@@ -1,0 +1,2160 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir() {
+  local source="$1" dir target
+  while [ -L "$source" ]; do
+    dir="$(cd -P "$(dirname "$source")" >/dev/null 2>&1 && pwd)"
+    target="$(readlink "$source")"
+    case "$target" in
+      /*) source="$target" ;;
+      *) source="$dir/$target" ;;
+    esac
+  done
+  cd -P "$(dirname "$source")" >/dev/null 2>&1 && pwd
+}
+
+BIN_DIR="$(script_dir "${BASH_SOURCE[0]}")"
+BUNDLE_ROOT="${CODEX_BUNDLE_ROOT:-$(cd "$BIN_DIR/.." >/dev/null 2>&1 && pwd)}"
+PROFILES_ROOT="${CODEX_PROFILES_ROOT:-$BUNDLE_ROOT/profiles}"
+ACTIVE_LINK="${CODEX_ACTIVE_PROFILE_LINK:-$PROFILES_ROOT/current}"
+RUNTIME_ROOT="$BUNDLE_ROOT/runtime/codex"
+RUNTIME_CURRENT="$RUNTIME_ROOT/current"
+SHARED_CODEX_ROOT="${CODEX_SHARED_ROOT:-$BUNDLE_ROOT/shared/codex}"
+DEFAULT_TZ="JST-9"
+DEFAULT_MODEL="gpt-6.1-sol"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  codex-profile list
+  codex-profile current
+  codex-profile paths
+  codex-profile init <name>
+  codex-profile import <name> <codex-home>
+  codex-profile import-history <codex-home> [--cwd <absolute-cwd>]
+  codex-profile sync-history [sync-options...]
+  codex-profile switch <name>
+  codex-profile run [name] [-- <codex-args>...]
+  codex-profile resume [name] [-- <codex-resume-args>...]
+  codex-profile resume-last [name] [-- <codex-resume-args>...]
+  codex-profile handoff <target-profile> <session-id>
+  codex-profile backup [name] [backup.tar.gz]
+  codex-profile archive-status [archive-options...]
+  codex-profile archive-run [archive-options...]
+  codex-profile restore <session-id>
+  codex-profile restore-project <absolute-cwd>
+  codex-profile doctor
+
+Environment:
+  CODEX_BUNDLE_ROOT              override bundle root; default is parent of bin/
+  CODEX_PROFILES_ROOT            default: $CODEX_BUNDLE_ROOT/profiles
+  CODEX_ACTIVE_PROFILE_LINK      default: $CODEX_PROFILES_ROOT/current
+  CODEX_SHARED_ROOT              default: $CODEX_BUNDLE_ROOT/shared/codex
+  CODEX_REAL_BIN                 optional Codex launcher path; must stay in bundle unless allowed
+  CODEX_TZ                       default: JST-9
+  CODEX_HISTORY_KEEP_DAYS        recent resume-history window; default: 3
+  CODEX_HISTORY_STABLE_SECONDS   minimum age before importing a closed rollout; default: 0
+  CODEX_HISTORY_LOCK_TIMEOUT_SECONDS      history maintenance lock wait; default: 10
+  CODEX_HISTORY_DB_TIMEOUT_SECONDS        history SQLite busy wait; default: 10
+  CODEX_HISTORY_REPAIR_DB_TIMEOUT_SECONDS launch-time rollout-path repair wait; default: 60
+  CODEX_HISTORY_PREPARE_INTERVAL_SECONDS  reuse successful resume prep; default: 60
+  CODEX_AUTO_HISTORY_MAINTENANCE=1        opt in to blocking resume-time history prep
+  CODEX_RUNTIME_CACHE_LOCK_TIMEOUT_SECONDS runtime cache lock wait; default: 30
+  CODEX_RUNTIME_HOME_ROOT        default: $CODEX_BUNDLE_ROOT/.work/runtime-homes-<uid>
+  CODEX_RUNTIME_HOME_LOCK_TIMEOUT_SECONDS runtime-state merge lock wait; default: 30
+  CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS trusted-state/profile-file lock wait; default: 30
+  CODEX_RUNTIME_CACHE_ROOT       default: $CODEX_BUNDLE_ROOT/.work/runtime-cache-<uid>
+  CODEX_ALLOW_PROXY=1            allow proxy environment variables
+  CODEX_ALLOW_EXTERNAL_RUNTIME=1 allow CODEX_REAL_BIN outside this bundle
+  CODEX_ALLOW_ENV_OVERRIDES=1    allow OpenAI/provider/auth environment overrides
+  CODEX_ALLOW_DIRECT_PROFILE_RUNTIME=1 bypass old/direct CODEX_HOME process check
+  CODEX_ALLOW_AUTH_IDENTITY_CHANGE=1 allow a non-login launch to switch accounts
+  CODEX_ALLOW_PROFILE_CONFIG_CHANGE=1 allow Codex to persist config.toml changes
+  CODEX_PROFILE_GUARD_POLL_SECONDS profile auth guard interval; default: 0.5
+  CODEX_PROFILE_GUARD_SWEEP_INTERVAL_SECONDS stale guard-dir sweep interval; default: 300
+  CODEX_PROFILE_GUARD_SWEEP_BUDGET directories examined per sweep; default: 400
+  CODEX_PROFILE_GUARD_STALE_AGE age (date -d) past which an unowned guard dir is stale; default: 4 days
+  CODEX_PROFILE_GUARD_HEARTBEAT_SECONDS live guard-dir mtime refresh interval; default: 600
+  CODEX_PROFILE_GUARD_LOCK_TIMEOUT_SECONDS profile auth guard lock wait; default: 20
+
+Proxy opt-in (Bash):
+  export CODEX_ALLOW_PROXY=1
+  codex-profile run account-a
+  Or for one launch: CODEX_ALLOW_PROXY=1 codex-profile run account-a
+  Bash `set CODEX_ALLOW_PROXY=1` does not export an environment variable.
+
+Model:
+  Account credentials and config have a protected per-profile baseline. Runtime copies
+  and persistent compatibility mirrors cannot replace that baseline implicitly.
+  Sessions, session index, history, explicit Codex memories, goals, thread state, and
+  shell snapshots are linked to shared/codex so every account sees the same local
+  memory and resume state. Logs stay profile-local.
+  Use `--` before a prompt or session id that could be mistaken for a profile.
+USAGE
+}
+
+die() {
+  echo "codex-profile: $*" >&2
+  exit 1
+}
+
+note() {
+  echo "codex-profile: $*" >&2
+}
+
+resolve_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m "$path"
+  else
+    readlink -f "$path"
+  fi
+}
+
+path_under() {
+  local child root
+  child="$(resolve_path "$1")"
+  root="$(resolve_path "$2")"
+  case "$child" in
+    "$root"|"$root"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+path_under_resolved() {
+  local child="$1" root="$2"
+  case "$child" in
+    "$root"|"$root"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+relative_to_dir() {
+  local from_dir="$1" target="$2"
+  if realpath --relative-to="$from_dir" "$target" >/dev/null 2>&1; then
+    realpath --relative-to="$from_dir" "$target"
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
+ensure_root() {
+  local managed_root
+  for managed_root in "$PROFILES_ROOT" "$BUNDLE_ROOT/backups" "$BUNDLE_ROOT/runtime" \
+    "$RUNTIME_ROOT" "$RUNTIME_ROOT/versions" "$BUNDLE_ROOT/shared" "$SHARED_CODEX_ROOT"; do
+    [ ! -L "$managed_root" ] || die "managed root must not be a symlink: $managed_root"
+  done
+  mkdir -p "$PROFILES_ROOT/default" "$BUNDLE_ROOT/backups" \
+    "$RUNTIME_ROOT/versions" "$SHARED_CODEX_ROOT"
+  chmod 700 "$BUNDLE_ROOT" "$BIN_DIR" "$PROFILES_ROOT" \
+    "$PROFILES_ROOT/default" "$BUNDLE_ROOT/backups" "$BUNDLE_ROOT/runtime" \
+    "$RUNTIME_ROOT" "$RUNTIME_ROOT/versions" "$BUNDLE_ROOT/shared" \
+    "$SHARED_CODEX_ROOT" 2>/dev/null || true
+  if [ ! -e "$ACTIVE_LINK" ] && [ ! -L "$ACTIVE_LINK" ]; then
+    (cd "$PROFILES_ROOT" && ln -sfn default current)
+  fi
+}
+
+runtime_version_dir() {
+  local target
+  [ -L "$RUNTIME_CURRENT" ] || die "runtime current link is missing: $RUNTIME_CURRENT"
+  target="$(resolve_path "$RUNTIME_CURRENT")"
+  path_under "$target" "$RUNTIME_ROOT/versions" || die "runtime link escapes runtime root: $target"
+  dirname "$(dirname "$target")"
+}
+
+ensure_runtime_available() {
+  local version_dir parts_dir part_manifest archive_sha tmp_archive tmp_dir expected actual
+  [ -x "$RUNTIME_CURRENT" ] && return 0
+
+  version_dir="$(runtime_version_dir)"
+  parts_dir="$version_dir.parts"
+  [ -d "$parts_dir" ] || return 0
+  part_manifest="$parts_dir/MANIFEST.sha256"
+
+  if [ -f "$part_manifest" ] && command -v sha256sum >/dev/null 2>&1; then
+    (cd "$parts_dir" && sha256sum -c MANIFEST.sha256 >/dev/null)
+  fi
+  compgen -G "$parts_dir/part-*" >/dev/null || \
+    die "runtime is missing and no parts were found under $parts_dir"
+  [ ! -e "$version_dir" ] || \
+    die "runtime directory exists but is incomplete: $version_dir"
+
+  tmp_archive="$RUNTIME_ROOT/versions/.codex-runtime.$$.tar.gz"
+  tmp_dir="$version_dir.tmp.$$"
+  rm -f "$tmp_archive"
+  rm -rf "$tmp_dir"
+  cat "$parts_dir"/part-* > "$tmp_archive"
+
+  archive_sha="$parts_dir/runtime.tar.gz.sha256"
+  if [ -f "$archive_sha" ] && command -v sha256sum >/dev/null 2>&1; then
+    expected="$(awk '{print $1}' "$archive_sha")"
+    actual="$(sha256sum "$tmp_archive" | awk '{print $1}')"
+    if [ "$expected" != "$actual" ]; then
+      rm -f "$tmp_archive"
+      die "reassembled Codex runtime archive hash mismatch"
+    fi
+  fi
+
+  mkdir -p "$tmp_dir"
+  tar -xzf "$tmp_archive" -C "$tmp_dir"
+  rm -f "$tmp_archive"
+  if [ -f "$tmp_dir/MANIFEST.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
+    (cd "$tmp_dir" && sha256sum -c MANIFEST.sha256 >/dev/null) || {
+      rm -rf "$tmp_dir"
+      die "extracted Codex runtime hash mismatch"
+    }
+  fi
+  chmod -R go-rwx "$tmp_dir" 2>/dev/null || true
+  chmod 700 "$tmp_dir/bin/codex" "$tmp_dir/bin/codex-code-mode-host" \
+    "$tmp_dir/codex-path/rg" "$tmp_dir/codex-resources/bwrap" \
+    "$tmp_dir/codex-resources/zsh/bin/zsh" 2>/dev/null || true
+  mv "$tmp_dir" "$version_dir"
+}
+
+valid_name() {
+  case "${1:-}" in
+    ""|*/*|.*|*..*) return 1 ;;
+  esac
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+require_name() {
+  local name="${1:-}"
+  valid_name "$name" || die "invalid profile name: ${name:-<empty>}"
+}
+
+profile_entry() {
+  printf '%s/%s\n' "$PROFILES_ROOT" "$1"
+}
+
+profile_home() {
+  local name="$1" entry resolved
+  require_name "$name"
+  # Fresh checkouts contain no local profile directories.
+  [ -d "$PROFILES_ROOT" ] || ensure_root
+  entry="$(profile_entry "$name")"
+  [ -d "$entry" ] || die "unknown profile: $name"
+  resolved="$(resolve_path "$entry")"
+  path_under "$resolved" "$PROFILES_ROOT" || \
+    die "profile escapes profiles root: $name -> $resolved"
+  printf '%s\n' "$resolved"
+}
+
+active_home() {
+  local resolved
+  [ -d "$PROFILES_ROOT" ] || ensure_root
+  [ -e "$ACTIVE_LINK" ] || die "no active profile; run: codex-profile switch <name>"
+  resolved="$(resolve_path "$ACTIVE_LINK")"
+  [ -d "$resolved" ] || die "active profile is not a directory: $resolved"
+  path_under "$resolved" "$PROFILES_ROOT" || die "active profile escapes profiles root: $resolved"
+  printf '%s\n' "$resolved"
+}
+
+active_name() {
+  local active entry name
+  [ -e "$ACTIVE_LINK" ] || return 1
+  active="$(active_home)"
+  find "$PROFILES_ROOT" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null |
+    while IFS= read -r entry; do
+      name="$(basename "$entry")"
+      [ "$(resolve_path "$entry")" = "$active" ] && printf '%s\n' "$name" && break
+    done
+}
+
+secure_profile_perms() {
+  local home="$1"
+  [ -d "$home" ] || return 0
+  chmod 700 "$home" 2>/dev/null || true
+  find "$home" -xdev -type d -exec chmod 700 {} + 2>/dev/null || true
+  find "$home" -xdev -type f -exec chmod go-rwx {} + 2>/dev/null || true
+}
+
+ensure_lean_mcp_config() {
+  local home="$1" config config_lock_fd
+  config="$home/.codex/config.toml"
+  command -v flock >/dev/null 2>&1 || die "flock is required for profile config protection"
+  exec {config_lock_fd}>"$home/.codex/config.lock"
+  chmod 600 "$home/.codex/config.lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$config_lock_fd"; then
+    exec {config_lock_fd}>&-
+    die "timed out waiting for profile config lock: $config"
+  fi
+  "$BIN_DIR/codex-config" ensure-lean --config "$config" --model "$DEFAULT_MODEL" ||
+    die "could not initialize Lean MCP configuration"
+  chmod 600 "$config" 2>/dev/null || true
+  flock -u "$config_lock_fd"
+  exec {config_lock_fd}>&-
+}
+
+profile_config() {
+  local home="$1" config
+  config="$home/.codex/config.toml"
+  # Launch accepts regular user edits from the compatibility path first.
+  if { [ ! -f "$config" ] || [ -L "$config" ]; } &&
+    [ -d "$home/.codex-profile-state" ] && [ ! -L "$home/.codex-profile-state" ]; then
+    config="$home/.codex-profile-state/config.toml"
+  fi
+  printf '%s\n' "$config"
+}
+
+profile_runtime_path() {
+  local home="$1" host_home="$2" launcher="$3" runtime_path
+  runtime_path="$(dirname "$(dirname "$launcher")")/codex-path"
+  [ -x "$runtime_path/rg" ] || runtime_path="$(runtime_version_dir)/codex-path"
+  printf '%s\n' "$BIN_DIR:$runtime_path:$home/.local/bin:${host_home:+$host_home/.local/bin:}$PATH"
+}
+
+find_lean_project_root() {
+  local dir="$1" parent
+  dir="$(resolve_path "$dir")"
+  [ -d "$dir" ] || dir="$(dirname "$dir")"
+  while :; do
+    if [ -f "$dir/lean-toolchain" ] && \
+      { [ -f "$dir/lakefile.toml" ] || [ -f "$dir/lakefile.lean" ]; }; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    [ "$dir" != / ] || break
+    parent="$(dirname "$dir")"
+    [ "$parent" != "$dir" ] || break
+    dir="$parent"
+  done
+  return 1
+}
+
+ensure_profile_scaffold() {
+  local home="$1"
+  mkdir -p "$home/.codex" "$home/.config" "$home/.cache" \
+    "$home/.local/share" "$home/.local/bin"
+  chmod 700 "$home" "$home/.codex" "$home/.config" "$home/.cache" \
+    "$home/.local" "$home/.local/share" "$home/.local/bin" 2>/dev/null || true
+  [ -f "$home/.codex/auth.json" ] && chmod 600 "$home/.codex/auth.json" 2>/dev/null || true
+  [ -f "$home/.codex/config.toml" ] && chmod 600 "$home/.codex/config.toml" 2>/dev/null || true
+  if [ ! -e "$home/.codex-profile-state" ] && [ ! -L "$home/.codex-profile-state" ]; then
+    ensure_lean_mcp_config "$home"
+  fi
+}
+
+ensure_shared_state() {
+  local name
+  mkdir -p "$SHARED_CODEX_ROOT"
+  for name in sessions archived_sessions shell_snapshots thread-writer-locks; do
+    mkdir -p "$SHARED_CODEX_ROOT/$name"
+  done
+  touch "$SHARED_CODEX_ROOT/history.jsonl" "$SHARED_CODEX_ROOT/session_index.jsonl"
+  chmod 700 "$BUNDLE_ROOT/shared" "$SHARED_CODEX_ROOT" \
+    "$SHARED_CODEX_ROOT/sessions" "$SHARED_CODEX_ROOT/archived_sessions" \
+    "$SHARED_CODEX_ROOT/shell_snapshots" \
+    "$SHARED_CODEX_ROOT/thread-writer-locks" 2>/dev/null || true
+  chmod 600 "$SHARED_CODEX_ROOT/history.jsonl" "$SHARED_CODEX_ROOT/session_index.jsonl" 2>/dev/null || true
+}
+
+link_shared_dir() {
+  local codex_home="$1" name="$2" mode="${3:-full}" profile_path target rel
+  profile_path="$codex_home/$name"
+  target="$SHARED_CODEX_ROOT/$name"
+  mkdir -p "$target"
+
+  if [ -L "$profile_path" ]; then
+    [ "$mode" = fast ] && return 0
+    path_under "$(resolve_path "$profile_path")" "$SHARED_CODEX_ROOT" && return 0
+    die "refusing to replace external symlink: $profile_path -> $(resolve_path "$profile_path")"
+  fi
+  if [ -e "$profile_path" ]; then
+    [ -d "$profile_path" ] || die "cannot share non-directory path: $profile_path"
+    if find "$profile_path" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
+      if command -v rsync >/dev/null 2>&1; then
+        rsync -a "$profile_path"/ "$target"/
+      else
+        (cd "$profile_path" && tar -cf - .) | (cd "$target" && tar -xf -)
+      fi
+    fi
+    rm -rf "$profile_path"
+  fi
+  rel="$(relative_to_dir "$(dirname "$profile_path")" "$target")"
+  ln -sfn "$rel" "$profile_path"
+}
+
+link_shared_history() {
+  local codex_home="$1" mode="${2:-full}" profile_path target rel
+  profile_path="$codex_home/history.jsonl"
+  target="$SHARED_CODEX_ROOT/history.jsonl"
+  touch "$target"
+
+  if [ -L "$profile_path" ]; then
+    [ "$mode" = fast ] && return 0
+    path_under "$(resolve_path "$profile_path")" "$SHARED_CODEX_ROOT" && return 0
+    die "refusing to replace external symlink: $profile_path -> $(resolve_path "$profile_path")"
+  fi
+  if [ -e "$profile_path" ]; then
+    [ -f "$profile_path" ] || die "cannot share non-file path: $profile_path"
+    [ ! -s "$profile_path" ] || cat "$profile_path" >> "$target"
+    rm -f "$profile_path"
+  fi
+  rel="$(relative_to_dir "$(dirname "$profile_path")" "$target")"
+  ln -sfn "$rel" "$profile_path"
+  chmod 600 "$target" 2>/dev/null || true
+}
+
+link_shared_session_index() {
+  local codex_home="$1" mode="${2:-full}" profile_path target rel
+  profile_path="$codex_home/session_index.jsonl"
+  target="$SHARED_CODEX_ROOT/session_index.jsonl"
+  touch "$target"
+
+  if [ -L "$profile_path" ]; then
+    [ "$mode" = fast ] && return 0
+    path_under "$(resolve_path "$profile_path")" "$SHARED_CODEX_ROOT" && return 0
+    die "refusing to replace external symlink: $profile_path -> $(resolve_path "$profile_path")"
+  fi
+  if [ -e "$profile_path" ]; then
+    rm -f "$profile_path"
+  fi
+  rel="$(relative_to_dir "$(dirname "$profile_path")" "$target")"
+  ln -sfn "$rel" "$profile_path"
+  chmod 600 "$target" 2>/dev/null || true
+}
+
+is_shared_database_name() {
+  [[ "$1" =~ ^(state|memories|goals)_[0-9]+\.sqlite$ ]]
+}
+
+ensure_local_logs() {
+  local home="$1" path target
+  for path in "$home/.codex"/logs_*.sqlite; do
+    [ -L "$path" ] || continue
+    target="$(resolve_path "$path")"
+    if path_under "$target" "$SHARED_CODEX_ROOT"; then
+      rm -f "$path"
+      note "detached shared log database; new logs are profile-local: $path"
+    fi
+  done
+}
+
+link_shared_database() {
+  local codex_home="$1" name="$2" mode="${3:-full}" profile_path target rel suffix
+  is_shared_database_name "$name" || die "refusing unknown shared database name: $name"
+  profile_path="$codex_home/$name"
+  target="$SHARED_CODEX_ROOT/$name"
+
+  if [ -L "$profile_path" ]; then
+    [ "$mode" = fast ] && return 0
+    path_under "$(resolve_path "$profile_path")" "$SHARED_CODEX_ROOT" && return 0
+    die "refusing to replace external symlink: $profile_path -> $(resolve_path "$profile_path")"
+  fi
+  if [ -e "$profile_path" ]; then
+    [ -f "$profile_path" ] || die "cannot share non-file database: $profile_path"
+    if [ -e "$target" ]; then
+      if [ ! -s "$target" ]; then
+        [ ! -s "$target-wal" ] && [ ! -s "$target-shm" ] || \
+          die "shared database journal is active for $name; stop all bundle Codex processes before import"
+        rm -f "$target" "$target-wal" "$target-shm"
+        mv "$profile_path" "$target"
+        for suffix in -wal -shm; do
+          [ ! -e "$profile_path$suffix" ] || mv "$profile_path$suffix" "$target$suffix"
+        done
+      elif command -v cmp >/dev/null 2>&1 && cmp -s "$profile_path" "$target"; then
+        [ ! -e "$profile_path-wal" ] && [ ! -e "$profile_path-shm" ] || \
+          die "database journal conflict for $name; stop Codex and checkpoint $profile_path before import"
+        rm -f "$profile_path"
+      else
+        die "database conflict for $name; keep Codex stopped and resolve $profile_path versus $target"
+      fi
+    else
+      mv "$profile_path" "$target"
+      for suffix in -wal -shm; do
+        [ ! -e "$profile_path$suffix" ] || mv "$profile_path$suffix" "$target$suffix"
+      done
+    fi
+  fi
+  [ -e "$target" ] || touch "$target"
+  rel="$(relative_to_dir "$(dirname "$profile_path")" "$target")"
+  ln -sfn "$rel" "$profile_path"
+  chmod 600 "$target" 2>/dev/null || true
+}
+
+ensure_shared_databases() {
+  local codex_home="$1" mode="${2:-full}" path name
+  local -A seen=()
+  for path in "$codex_home"/state_*.sqlite "$codex_home"/memories_*.sqlite \
+    "$codex_home"/goals_*.sqlite; do
+    [ -e "$path" ] || continue
+    name="${path##*/}"
+    [ -z "${seen[$name]+x}" ] || continue
+    seen[$name]=1
+    link_shared_database "$codex_home" "$name" "$mode"
+  done
+
+  for name in state_5.sqlite memories_1.sqlite goals_1.sqlite; do
+    [ -z "${seen[$name]+x}" ] || continue
+    seen[$name]=1
+    link_shared_database "$codex_home" "$name" "$mode"
+  done
+
+  for path in "$SHARED_CODEX_ROOT"/state_*.sqlite "$SHARED_CODEX_ROOT"/memories_*.sqlite \
+    "$SHARED_CODEX_ROOT"/goals_*.sqlite; do
+    [ -e "$path" ] || continue
+    name="${path##*/}"
+    [ -z "${seen[$name]+x}" ] || continue
+    seen[$name]=1
+    link_shared_database "$codex_home" "$name" "$mode"
+  done
+}
+
+ensure_shared_memory() {
+  local home="$1" mode="${2:-full}" codex_home name
+  codex_home="$home/.codex"
+  ensure_local_logs "$home"
+  repair_profile_runtime_helpers "$home"
+  case "$mode" in
+    full) reject_escaping_symlinks "$home" ;;
+    fast) check_escaping_symlinks "$home" 4 || die "profile contains disallowed top-level symlinks" ;;
+    *) die "unknown shared-memory validation mode: $mode" ;;
+  esac
+  reject_shared_symlinks
+  ensure_profile_scaffold "$home"
+  ensure_shared_state
+  for name in sessions archived_sessions shell_snapshots thread-writer-locks; do
+    link_shared_dir "$codex_home" "$name" "$mode"
+  done
+  link_shared_history "$codex_home" "$mode"
+  link_shared_session_index "$codex_home" "$mode"
+  ensure_shared_databases "$codex_home" "$mode"
+  case "$mode" in
+    full) reject_escaping_symlinks "$home" ;;
+    fast) : ;;
+  esac
+  reject_shared_symlinks
+}
+
+ensure_profile_launcher() {
+  local home="$1" link link_dir rel
+  link="$home/.local/bin/codex"
+  link_dir="$(dirname "$link")"
+  mkdir -p "$link_dir"
+  ensure_runtime_available
+  [ -x "$RUNTIME_CURRENT" ] || die "bundled Codex runtime is missing: $RUNTIME_CURRENT"
+  rel="$(relative_to_dir "$link_dir" "$RUNTIME_CURRENT")"
+  ln -sfn "$rel" "$link"
+  chmod 700 "$link_dir" 2>/dev/null || true
+}
+
+repair_profile_runtime_helpers() {
+  local home="$1" arg_root directory name link target rel
+  # Older launches persisted runtime-owned arg0 links with absolute targets.
+  # Repair only dead helpers in real directories; arbitrary links still go
+  # through the normal containment checks below. Live helpers are untouched.
+  [ -d "$home/.codex" ] && [ ! -L "$home/.codex" ] || return 0
+  [ -d "$home/.codex/tmp" ] && [ ! -L "$home/.codex/tmp" ] || return 0
+  for arg_root in "$home/.codex/tmp/arg0" "$home/.codex/tmp/arg0-linux"; do
+    [ -d "$arg_root" ] && [ ! -L "$arg_root" ] || continue
+    for directory in "$arg_root"/codex-arg*; do
+      [ -d "$directory" ] && [ ! -L "$directory" ] || continue
+      for name in apply_patch applypatch codex-execve-wrapper codex-linux-sandbox; do
+        link="$directory/$name"
+        [ -L "$link" ] && [ ! -e "$link" ] || continue
+        target="$(readlink "$link")"
+        case "$target" in
+          /*/runtime/codex/versions/*/bin/codex|\
+          /*/.work/runtime-cache-*/*/bin/codex|\
+          /tmp/codex-bundle-runtime-cache-*/*/bin/codex)
+            rel="$(relative_to_dir "$directory" "$RUNTIME_CURRENT")"
+            ln -sfn -- "$rel" "$link"
+            note "repaired stale runtime helper: $link"
+            ;;
+        esac
+      done
+    done
+  done
+}
+
+profile_symlink_target_allowed() {
+  local root="$1" link="$2" target="$3" runtime_root="$4" shared_root="$5"
+  local runtime_cache_root="$6" rel name
+  if [ "$link" = "$root/.local/bin/codex" ] && path_under_resolved "$target" "$runtime_root"; then
+    return 0
+  fi
+  rel="${link#$root/.codex/}"
+  case "$rel" in
+    tmp/arg0/codex-arg*/apply_patch|tmp/arg0/codex-arg*/applypatch|\
+    tmp/arg0/codex-arg*/codex-execve-wrapper|tmp/arg0/codex-arg*/codex-linux-sandbox|\
+    tmp/arg0-linux/codex-arg*/apply_patch|tmp/arg0-linux/codex-arg*/applypatch|\
+    tmp/arg0-linux/codex-arg*/codex-execve-wrapper|tmp/arg0-linux/codex-arg*/codex-linux-sandbox)
+      if path_under_resolved "$target" "$runtime_root" ||
+        path_under_resolved "$target" "$runtime_cache_root" ||
+        path_under_resolved "$target" "/tmp/codex-bundle-runtime-cache-$(id -u)"; then
+        return 0
+      fi
+      ;;
+    sessions|archived_sessions|shell_snapshots|thread-writer-locks|history.jsonl|session_index.jsonl)
+      path_under_resolved "$target" "$shared_root" && return 0
+      ;;
+    *.sqlite)
+      name="$(basename "$rel")"
+      is_shared_database_name "$name" && path_under_resolved "$target" "$shared_root" && return 0
+      ;;
+  esac
+  if uv_cache_python_link_allowed "$root" "$link" "$target"; then
+    return 0
+  fi
+  if workspace_python_link_allowed "$root" "$link" "$target"; then
+    return 0
+  fi
+  path_under_resolved "$target" "$root"
+}
+
+workspace_python_link_allowed() {
+  local root="$1" link="$2" target="$3" name workspace_root
+  case "$link" in
+    "$root/.local/bin/"*) name="${link#"$root/.local/bin/"}" ;;
+    *) return 1 ;;
+  esac
+  [[ "$name" =~ ^python([0-9]+(\.[0-9]+)*)?$ ]] || return 1
+  [[ "${target##*/}" =~ ^python([0-9]+(\.[0-9]+)*)?$ ]] || return 1
+  workspace_root="$(resolve_path "$BUNDLE_ROOT/..")"
+  path_under_resolved "$target" "$workspace_root" &&
+    [ -f "$target" ] && [ -x "$target" ]
+}
+
+uv_cache_python_link_allowed() {
+  local root="$1" link="$2" target="$3" rel tail archive name target_dir
+  rel="${link#$root/}"
+  case "$rel" in
+    .cache/uv/archive-v0/*)
+      tail="${rel#.cache/uv/archive-v0/}" ;;
+    .codex/uv_cache/archive-v0/*)
+      tail="${rel#.codex/uv_cache/archive-v0/}" ;;
+    *) return 1 ;;
+  esac
+
+  archive="${tail%%/*}"
+  tail="${tail#*/}"
+  [ -n "$archive" ] || return 1
+  case "$tail" in
+    bin/*) ;;
+    *) return 1 ;;
+  esac
+  name="${tail#bin/}"
+  [ "$(basename "$name")" = "$name" ] || return 1
+  [[ "$name" =~ ^python([0-9]+(\.[0-9]+)*)?$ ]] || return 1
+
+  target_dir="$(dirname "$target")"
+  case "$target_dir" in
+    /usr/bin|/usr/local/bin) ;;
+    *) return 1 ;;
+  esac
+  [[ "$(basename "$target")" =~ ^python([0-9]+(\.[0-9]+)*)?$ ]] && \
+    [ -f "$target" ] && [ -x "$target" ]
+}
+
+check_escaping_symlinks() {
+  local root="$1" maxdepth="${2:-}" link target runtime_root shared_root runtime_cache_root ok=0
+  root="$(resolve_path "$root")"
+  runtime_root="$(resolve_path "$RUNTIME_ROOT")"
+  shared_root="$(resolve_path "$SHARED_CODEX_ROOT")"
+  runtime_cache_root="$(resolve_path "${CODEX_RUNTIME_CACHE_ROOT:-$BUNDLE_ROOT/.work/runtime-cache-$(id -u)}")"
+  if [ -n "$maxdepth" ]; then
+    while IFS= read -r link; do
+      target="$(resolve_path "$link")"
+      if ! profile_symlink_target_allowed "$root" "$link" "$target" "$runtime_root" "$shared_root" "$runtime_cache_root"; then
+        echo "escaping symlink: $link -> $target" >&2
+        ok=1
+      fi
+    done < <(find "$root" -xdev -maxdepth "$maxdepth" -type l -print 2>/dev/null)
+  else
+    while IFS= read -r link; do
+      target="$(resolve_path "$link")"
+      if ! profile_symlink_target_allowed "$root" "$link" "$target" "$runtime_root" "$shared_root" "$runtime_cache_root"; then
+        echo "escaping symlink: $link -> $target" >&2
+        ok=1
+      fi
+    done < <(find "$root" -xdev -type l -print 2>/dev/null)
+  fi
+  return "$ok"
+}
+
+reject_escaping_symlinks() {
+  check_escaping_symlinks "$1" || die "profile contains symlinks that point outside allowed roots"
+}
+
+reject_shared_symlinks() {
+  local link target ok=0
+  while IFS= read -r link; do
+    target="$(resolve_path "$link")"
+    if ! path_under "$target" "$SHARED_CODEX_ROOT"; then
+      echo "escaping shared symlink: $link -> $target" >&2
+      ok=1
+    fi
+  done < <(find "$SHARED_CODEX_ROOT" -xdev -type l -print 2>/dev/null)
+  [ "$ok" -eq 0 ] || die "shared Codex state contains escaping symlinks"
+}
+
+proxy_env_lines() {
+  env | awk -F= '{
+    name=$1; lname=tolower(name)
+    if (lname ~ /^(http_proxy|https_proxy|all_proxy|no_proxy|proxy)$/ || lname ~ /(^|_)(http_proxy|https_proxy|all_proxy|no_proxy)$/) print name"="substr($0, length($1)+2)
+  }'
+}
+
+override_env_lines() {
+  env | awk -F= '{
+    name=$1; uname=toupper(name)
+    # Runtime metadata inherited from a parent Codex session is not a provider
+    # override. Shared session/log paths and plugin sync are reset at launch.
+    if (uname ~ /^CODEX_(VERSION|SHARED_SESSIONS_ROOT|LOG_DB_PATH|DISABLE_STARTUP_PLUGIN_SYNC|APPLY_PATCH_PRESERVE_LINE_ENDINGS)$/) next
+    if (uname ~ /^CODEX_(BUNDLE_ROOT|PROFILES_ROOT|ACTIVE_PROFILE_LINK|SHARED_ROOT|REAL_BIN|TZ|HISTORY_KEEP_DAYS|HISTORY_STABLE_SECONDS|HISTORY_LOCK_TIMEOUT_SECONDS|HISTORY_DB_TIMEOUT_SECONDS|HISTORY_REPAIR_DB_TIMEOUT_SECONDS|HISTORY_PREPARE_INTERVAL_SECONDS|AUTO_HISTORY_MAINTENANCE|RUNTIME_CACHE_LOCK_TIMEOUT_SECONDS|RUNTIME_CACHE_ROOT|RUNTIME_HOME_ROOT|RUNTIME_HOME_LOCK_TIMEOUT_SECONDS|PROFILE_STATE_LOCK_TIMEOUT_SECONDS|USE_LOCAL_RUNTIME_CACHE|ALLOW_DUPLICATE_SESSION|ALLOW_DIRECT_PROFILE_RUNTIME|ALLOW_AUTH_IDENTITY_CHANGE|ALLOW_PROFILE_CONFIG_CHANGE|PROFILE_GUARD_POLL_SECONDS|PROFILE_GUARD_LOCK_TIMEOUT_SECONDS|ALLOW_PROXY|ALLOW_EXTERNAL_RUNTIME|ALLOW_ENV_OVERRIDES|HOME|THREAD_ID|SESSION_ID|TOOL_CALL_ID|CI|MANAGED_BY_NPM|MANAGED_PACKAGE_ROOT|PERMISSION_PROFILE|SANDBOX_NETWORK_DISABLED|PROFILE_PRESERVE_MODEL_CONFIG)$/) next
+    if (uname ~ /^(OPENAI_|CODEX_|AZURE_OPENAI_|AZURE_|AWS_|GOOGLE_APPLICATION_CREDENTIALS$|GOOGLE_CLOUD_)/) print name"=<set>"
+  }'
+}
+
+require_safe_env() {
+  if [ "${CODEX_ALLOW_PROXY:-0}" != "1" ] && proxy_env_lines | grep -q .; then
+    proxy_env_lines | sed -E 's#://[^:@/]+:[^@/]+@#://<redacted>@#' >&2
+    die 'proxy environment variables detected; if intentional, run: export CODEX_ALLOW_PROXY=1; then retry. For one launch: CODEX_ALLOW_PROXY=1 ./bin/codex-profile run account-a. Bash `set CODEX_ALLOW_PROXY=1` does not export it'
+  fi
+  if [ "${CODEX_ALLOW_ENV_OVERRIDES:-0}" != "1" ] && override_env_lines | grep -q .; then
+    override_env_lines >&2
+    die 'OpenAI/Codex/provider environment overrides detected; unset them or run: export CODEX_ALLOW_ENV_OVERRIDES=1'
+  fi
+}
+
+direct_profile_runtime_pids() {
+  # One process-table scan avoids thousands of readlink subprocesses and Bash
+  # environment reads on hosts running many concurrent Codex sessions.
+  "$BIN_DIR/codex-history" direct-runtime-pids --profile-home "$1" --exclude-pid "$$"
+}
+
+direct_profile_runtime_guard() {
+  local home="$1" allow pids
+  allow="${CODEX_ALLOW_DIRECT_PROFILE_RUNTIME:-0}"
+  case "$allow" in
+    0) ;;
+    1) return 0 ;;
+    *) die "CODEX_ALLOW_DIRECT_PROFILE_RUNTIME must be 0 or 1" ;;
+  esac
+  pids="$(direct_profile_runtime_pids "$home" | paste -sd, -)" ||
+    die "could not inspect processes using the persistent CODEX_HOME"
+  if [ -n "$pids" ]; then
+    die "profile $(basename "$home") still has processes using its persistent CODEX_HOME (PIDs: $pids);" \
+      "exit those old or bypassing Codex processes before launching"
+  fi
+}
+
+resolve_launcher() {
+  local candidate
+  ensure_runtime_available
+  if [ -n "${CODEX_REAL_BIN:-}" ]; then
+    [ -x "$CODEX_REAL_BIN" ] || die "CODEX_REAL_BIN is not executable: $CODEX_REAL_BIN"
+    candidate="$(resolve_path "$CODEX_REAL_BIN")"
+    if ! path_under "$candidate" "$RUNTIME_ROOT" && [ "${CODEX_ALLOW_EXTERNAL_RUNTIME:-0}" != "1" ]; then
+      die "CODEX_REAL_BIN points outside this bundle: $candidate"
+    fi
+    printf '%s\n' "$candidate"
+    return
+  fi
+  [ -x "$RUNTIME_CURRENT" ] || die "cannot find bundled Codex runtime under $RUNTIME_ROOT"
+  candidate="$(resolve_path "$RUNTIME_CURRENT")"
+  path_under "$candidate" "$RUNTIME_ROOT" || die "bundled runtime escapes runtime root: $candidate"
+  printf '%s\n' "$candidate"
+}
+
+init_profile() {
+  local name="$1" home
+  require_name "$name"
+  ensure_root
+  home="$(profile_entry "$name")"
+  [ ! -e "$home" ] || die "profile already exists: $name"
+  ensure_profile_scaffold "$home"
+  ensure_shared_memory "$home"
+  ensure_profile_launcher "$home"
+  ensure_trusted_profile_state "$home"
+  secure_profile_perms "$home"
+  note "created empty profile: $name"
+  note "start it with: $BIN_DIR/codex-profile run $name"
+}
+
+import_profile() {
+  local name="$1" src="$2" home tmp
+  require_name "$name"
+  [ -d "$src" ] || die "source CODEX_HOME is not a directory: $src"
+  ensure_root
+  home="$(profile_entry "$name")"
+  [ ! -e "$home" ] || die "profile already exists: $name"
+  tmp="$PROFILES_ROOT/.import-$name.$$"
+  [ ! -e "$tmp" ] || die "temporary import path already exists: $tmp"
+
+  if ! (
+    set -e
+    ensure_profile_scaffold "$tmp"
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a --exclude='/tmp/' "$src"/ "$tmp/.codex"/
+    else
+      (cd "$src" && tar --exclude='./tmp' -cf - .) | (cd "$tmp/.codex" && tar -xf -)
+    fi
+    reject_escaping_symlinks "$tmp"
+    reject_shared_symlinks
+    ensure_shared_memory "$tmp"
+    ensure_profile_launcher "$tmp"
+    ensure_trusted_profile_state "$tmp"
+    reject_escaping_symlinks "$tmp"
+    reject_shared_symlinks
+    secure_profile_perms "$tmp"
+  ); then
+    rm -rf "$tmp"
+    die "import failed; removed incomplete profile staging for $name"
+  fi
+
+  mv "$tmp" "$home"
+  if ! (reject_escaping_symlinks "$home" && reject_shared_symlinks); then
+    rm -rf "$home"
+    die "import became unsafe after final placement; removed incomplete profile $name"
+  fi
+  note "imported $name into $home"
+}
+
+switch_profile() {
+  local name="$1"
+  profile_home "$name" >/dev/null
+  ensure_root
+  (cd "$PROFILES_ROOT" && ln -sfn "$name" current)
+  note "active profile: $name"
+  note "home: $(profile_home "$name")"
+}
+
+profile_concurrency_guard() {
+  local home="$1" session_id="" lock_dir lock_file
+  shift
+  if [ "${1:-}" != "resume" ] || [[ ! "${2:-}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+    return 0
+  fi
+  session_id="${2}"
+  if [ "${CODEX_ALLOW_DUPLICATE_SESSION:-0}" = 1 ]; then
+    return 0
+  fi
+  command -v flock >/dev/null 2>&1 || die "flock is required for duplicate session protection"
+  lock_dir="$home/.codex/run-locks"
+  mkdir -p "$lock_dir"
+  chmod 700 "$lock_dir" 2>/dev/null || true
+  lock_file="$lock_dir/session-$session_id.lock"
+  exec 9>"$lock_file"
+  if ! flock -n 9; then
+    die "session $session_id is already running in profile $(basename "$home"); set CODEX_ALLOW_DUPLICATE_SESSION=1 only if duplicate resume is intentional"
+  fi
+  CODEX_SESSION_LOCKED=1
+}
+
+local_runtime_launcher() {
+  local launcher="$1" version_dir version_name cache_root cache_dir tmp lock_timeout
+  if [ "${CODEX_USE_LOCAL_RUNTIME_CACHE:-1}" = 0 ]; then
+    printf '%s\n' "$launcher"
+    return 0
+  fi
+  version_dir="$(dirname "$(dirname "$launcher")")"
+  version_name="$(basename "$version_dir")"
+  cache_root="${CODEX_RUNTIME_CACHE_ROOT:-$BUNDLE_ROOT/.work/runtime-cache-$(id -u)}"
+  cache_dir="$cache_root/$version_name"
+  mkdir -p "$cache_root"
+  chmod 700 "$cache_root" 2>/dev/null || true
+  exec 7>"$cache_root/.cache.lock"
+  lock_timeout="${CODEX_RUNTIME_CACHE_LOCK_TIMEOUT_SECONDS:-30}"
+  [[ "$lock_timeout" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+    die "CODEX_RUNTIME_CACHE_LOCK_TIMEOUT_SECONDS must be a non-negative number"
+  if ! flock -w "$lock_timeout" 7; then
+    die "timed out waiting ${lock_timeout}s for runtime cache lock: $cache_root/.cache.lock"
+  fi
+  if [ ! -x "$cache_dir/bin/codex" ] || ! cmp -s "$version_dir/MANIFEST.sha256" "$cache_dir/MANIFEST.sha256"; then
+    tmp="$cache_root/.${version_name}.tmp.$$"
+    rm -rf "$tmp"
+    cp -a "$version_dir" "$tmp"
+    rm -rf "$cache_dir"
+    mv "$tmp" "$cache_dir"
+  fi
+  printf '%s\n' "$cache_dir/bin/codex"
+}
+
+runtime_file_digest() {
+  local target="$1"
+  if [ -f "$target" ] && [ ! -L "$target" ]; then
+    sha256sum -- "$target" | awk '{print $1}'
+  elif [ -e "$target" ] || [ -L "$target" ]; then
+    printf 'unsupported\n'
+  else
+    printf 'missing\n'
+  fi
+}
+
+runtime_home_entry_is_protected() {
+  # Paginated history is a derived SQLite projection of the shared rollouts.
+  # Keep its database and journals private to each launch: reusing a damaged
+  # profile cache blocks resume, and merging independent DB/WAL files can mix
+  # snapshots from concurrent runtimes. Codex rebuilds the requested history.
+  case "$1" in
+    thread_history_[0-9]*.sqlite|thread_history_[0-9]*.sqlite-wal|\
+    thread_history_[0-9]*.sqlite-shm|thread_history_[0-9]*.sqlite-journal|\
+    auth.json|auth.json.*|.auth.json.*|auth.lock|\
+    config.toml|config.toml.*|.config.toml.*|config.lock|\
+    .auth-guard.*|.config-guard.*|.runtime-state.*|.bundle-auth-sync.json|\
+    ..bundle-auth-sync.json.*|runtime-home.lock|AGENTS.override.md|app-server-control|tmp)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+runtime_codex_home_root() {
+  local root owner uid
+  uid="$(id -u)"
+  root="${CODEX_RUNTIME_HOME_ROOT:-$BUNDLE_ROOT/.work/runtime-homes-$uid}"
+  [ ! -L "$root" ] || die "runtime-home root must not be a symlink: $root"
+  mkdir -p "$root"
+  [ -d "$root" ] && [ ! -L "$root" ] ||
+    die "runtime-home root must be a real directory: $root"
+  owner="$(stat -c %u -- "$root" 2>/dev/null || printf invalid)"
+  [ "$owner" = "$uid" ] ||
+    die "runtime-home root is owned by uid $owner, expected $uid: $root"
+  chmod 700 "$root" 2>/dev/null ||
+    die "could not secure runtime-home root: $root"
+  printf '%s\n' "$root"
+}
+
+RUNTIME_CODEX_HOME_TO_CLEAN=""
+
+cleanup_runtime_codex_home() {
+  local runtime_home="${1:-}" runtime_root prefix
+  [ -n "$runtime_home" ] || return 0
+  runtime_root="$(runtime_codex_home_root)"
+  prefix="$runtime_root/codex-profile-home."
+  case "$runtime_home" in
+    "$prefix"??????) ;;
+    *)
+      note "refusing to clean unexpected runtime home: $runtime_home"
+      return 1
+      ;;
+  esac
+  if [ -e "$runtime_home" ] || [ -L "$runtime_home" ]; then
+    if [ ! -d "$runtime_home" ] || [ -L "$runtime_home" ]; then
+      note "refusing to clean non-directory runtime home: $runtime_home"
+      return 1
+    fi
+    rm -rf -- "$runtime_home"
+  fi
+}
+
+cleanup_runtime_codex_home_on_exit() {
+  local runtime_home="$RUNTIME_CODEX_HOME_TO_CLEAN"
+  RUNTIME_CODEX_HOME_TO_CLEAN=""
+  if [ -n "$runtime_home" ] && [ -f "$runtime_home/.bundle-auth-sync.json" ]; then
+    "$BIN_DIR/codex-auth" sync --profile-home "$HOME" \
+      --runtime-home "$runtime_home" || note "could not save runtime auth during cleanup"
+  fi
+  cleanup_runtime_codex_home "$runtime_home" || true
+}
+
+prepare_runtime_codex_home() {
+  local home="$1" source runtime_home entry name trusted_state trusted_value marker
+  local state_lock_fd runtime_root
+  source="$home/.codex"
+  trusted_state="$home/.codex-profile-state"
+  [ -d "$source" ] && [ ! -L "$source" ] ||
+    die "profile Codex home must be a real directory: $source"
+  runtime_root="$(runtime_codex_home_root)"
+  runtime_home="$(mktemp -d "$runtime_root/codex-profile-home.XXXXXX")"
+  chmod 700 "$runtime_home" 2>/dev/null || true
+  while IFS= read -r -d '' entry; do
+    name="${entry##*/}"
+    runtime_home_entry_is_protected "$name" && continue
+    if ! ln -s -- "$entry" "$runtime_home/$name"; then
+      cleanup_runtime_codex_home "$runtime_home" || true
+      die "could not link runtime state entry: $entry"
+    fi
+  done < <(find "$source" -mindepth 1 -maxdepth 1 -print0)
+
+  # Preserve the profile's selected global instructions and append bundle policy.
+  if [ -s "$BUNDLE_ROOT/AGENTS.md" ]; then
+    if [ -s "$source/AGENTS.override.md" ]; then
+      cat "$source/AGENTS.override.md" > "$runtime_home/AGENTS.override.md"
+    elif [ -s "$source/AGENTS.md" ]; then
+      cat "$source/AGENTS.md" > "$runtime_home/AGENTS.override.md"
+    fi
+    printf '\n' >> "$runtime_home/AGENTS.override.md"
+    cat "$BUNDLE_ROOT/AGENTS.md" >> "$runtime_home/AGENTS.override.md"
+    chmod 600 "$runtime_home/AGENTS.override.md"
+  elif [ -f "$source/AGENTS.override.md" ]; then
+    cp "$source/AGENTS.override.md" "$runtime_home/AGENTS.override.md"
+  fi
+
+  exec {state_lock_fd}>"$home/.codex-profile-state.lock"
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
+    exec {state_lock_fd}>&-
+    cleanup_runtime_codex_home "$runtime_home" || true
+    die "timed out reading trusted profile state"
+  fi
+  trusted_profile_state_validate_unlocked "$home"
+  for name in auth.json config.toml; do
+    trusted_value="$trusted_state/$name"
+    marker="$trusted_state/$name.missing"
+    if [ -f "$trusted_value" ] && [ ! -L "$trusted_value" ]; then
+      if ! cp -p -- "$trusted_value" "$runtime_home/$name"; then
+        flock -u "$state_lock_fd" 2>/dev/null || true
+        exec {state_lock_fd}>&-
+        cleanup_runtime_codex_home "$runtime_home" || true
+        die "could not copy trusted $name into isolated runtime home"
+      fi
+      chmod 600 "$runtime_home/$name" 2>/dev/null || true
+    elif [ ! -f "$marker" ] || [ -L "$marker" ]; then
+      flock -u "$state_lock_fd" 2>/dev/null || true
+      exec {state_lock_fd}>&-
+      cleanup_runtime_codex_home "$runtime_home" || true
+      die "trusted $name state changed while preparing runtime home"
+    fi
+  done
+  flock -u "$state_lock_fd" 2>/dev/null || true
+  exec {state_lock_fd}>&-
+  printf '%s\n' "$runtime_home"
+}
+
+runtime_command() {
+  # Login/logout can follow global CLI options. Do not interpret option values
+  # (or a prompt after --) as authorization to change the profile identity.
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) return 0 ;;
+      -c|--config|-m|--model|-p|--profile|-C|--cd|-a|--ask-for-approval|-s|--sandbox|\
+      -i|--image|--add-dir|--enable|--disable|--remote)
+        [ "$#" -ge 2 ] || return 0
+        shift 2 ;;
+      -*) shift ;;
+      *) printf '%s\n' "$1"; return 0 ;;
+    esac
+  done
+}
+
+launch_codex_process() {
+  local launcher="$1" lean_project="$2" override overrides
+  local -a config_args=(-c 'tui.alternate_screen="never"' -c 'tui.raw_output_mode=false'
+    -c 'cli_auth_credentials_store="file"')
+  shift 2
+  if ! overrides="$("$BIN_DIR/codex-config" runtime-args \
+    --config "$CODEX_HOME/config.toml" --project "$lean_project")"; then
+    note "could not prepare Lean MCP configuration"
+    return 1
+  fi
+  if [ -n "$overrides" ]; then
+    while IFS= read -r override; do config_args+=(-c "$override"); done <<< "$overrides"
+  fi
+  # Runtime homes are per-process: never start a shared background daemon.
+  # The embedded server exits with the interactive client.
+  local arg has_no_daemon=0
+  for arg in "$@"; do
+    [ "$arg" != --no-daemon ] || has_no_daemon=1
+  done
+  if [ "$has_no_daemon" = 0 ]; then
+    config_args+=(--no-daemon)
+  fi
+  if [ "${CODEX_SESSION_LOCKED:-0}" = 1 ]; then
+    "$launcher" "${config_args[@]}" "$@" 9>&-
+  else
+    "$launcher" "${config_args[@]}" "$@"
+  fi
+}
+
+restore_guarded_file() {
+  local snapshot="$1" target="$2" mode="$3" tmp
+  tmp="$(mktemp "$target.restore.XXXXXX")" || return 1
+  if ! cp -p -- "$snapshot" "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  chmod "$mode" "$tmp" 2>/dev/null || true
+  if ! mv -f -- "$tmp" "$target"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+trusted_profile_state_validate_unlocked() {
+  local home="$1" state name value marker present absent version
+  state="$home/.codex-profile-state"
+  [ -d "$state" ] && [ ! -L "$state" ] ||
+    die "trusted profile state must be a real directory: $state"
+  [ -f "$state/version" ] && [ ! -L "$state/version" ] ||
+    die "trusted profile state version is missing or unsafe: $state/version"
+  version="$(tr -d '\n' < "$state/version")"
+  [ "$version" = 1 ] || die "unsupported trusted profile state version: $version"
+  for name in auth.json config.toml; do
+    value="$state/$name"
+    marker="$state/$name.missing"
+    present=0
+    absent=0
+    if [ -e "$value" ] || [ -L "$value" ]; then
+      [ -f "$value" ] && [ ! -L "$value" ] ||
+        die "trusted $name must be a regular file: $value"
+      present=1
+    fi
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      [ -f "$marker" ] && [ ! -L "$marker" ] ||
+        die "trusted $name missing marker must be a regular file: $marker"
+      absent=1
+    fi
+    [ $((present + absent)) -eq 1 ] ||
+      die "trusted $name state is inconsistent under $state"
+  done
+}
+
+sync_profile_file_from_trusted_unlocked() {
+  local home="$1" name="$2" state value marker target lock
+  state="$home/.codex-profile-state"
+  value="$state/$name"
+  marker="$state/$name.missing"
+  target="$home/.codex/$name"
+  case "$name" in
+    auth.json) lock="$home/.codex/auth.lock" ;;
+    config.toml) lock="$home/.codex/config.lock" ;;
+    *) return 1 ;;
+  esac
+  if [ -f "$value" ] && [ ! -L "$value" ]; then
+    if [ -f "$target" ] && [ ! -L "$target" ] && cmp -s -- "$value" "$target"; then
+      chmod 600 "$target" 2>/dev/null || true
+      return 0
+    fi
+    persist_runtime_file "$value" "$target" "$lock" 600
+  elif [ -f "$marker" ] && [ ! -L "$marker" ]; then
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      return 0
+    fi
+    remove_runtime_profile_file "$target" "$lock"
+  else
+    return 1
+  fi
+}
+
+sync_profile_from_trusted_unlocked() {
+  local home="$1" name result=0
+  for name in auth.json config.toml; do
+    if ! sync_profile_file_from_trusted_unlocked "$home" "$name"; then
+      note "could not mirror trusted $name into the persistent profile; runtime isolation remains active"
+      result=1
+    fi
+  done
+  return "$result"
+}
+
+adopt_persistent_config_unlocked() {
+  local home="$1" state value marker target
+  state="$home/.codex-profile-state"
+  value="$state/config.toml"
+  marker="$state/config.toml.missing"
+  target="$home/.codex/config.toml"
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    return 0
+  fi
+  if [ ! -f "$target" ] || [ -L "$target" ]; then
+    note "ignored unsafe persistent config path: $target"
+    return 0
+  fi
+  if [ -f "$value" ] && [ ! -L "$value" ] && cmp -s -- "$target" "$value"; then
+    return 0
+  fi
+  if ! restore_guarded_file "$target" "$value" 600 || ! rm -f -- "$marker"; then
+    return 1
+  fi
+  note "accepted user edit from persistent profile config: $target"
+}
+
+ensure_trusted_profile_state() {
+  local home="$1" state lock staging source name state_lock_fd
+  state="$home/.codex-profile-state"
+  lock="$home/.codex-profile-state.lock"
+  [ -d "$home/.codex" ] && [ ! -L "$home/.codex" ] ||
+    die "profile Codex home must be a real directory: $home/.codex"
+  command -v flock >/dev/null 2>&1 ||
+    die "flock is required for trusted profile state"
+  exec {state_lock_fd}>"$lock"
+  chmod 600 "$lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
+    exec {state_lock_fd}>&-
+    die "timed out waiting for trusted profile state lock: $lock"
+  fi
+  if [ -L "$state" ] || { [ -e "$state" ] && [ ! -d "$state" ]; }; then
+    die "trusted profile state path is unsafe: $state"
+  fi
+  if [ ! -e "$state" ]; then
+    staging="$(mktemp -d "$home/.codex-profile-state.tmp.XXXXXX")"
+    chmod 700 "$staging" 2>/dev/null || true
+    for name in auth.json config.toml; do
+      source="$home/.codex/$name"
+      if [ -e "$source" ] || [ -L "$source" ]; then
+        if [ ! -f "$source" ] || [ -L "$source" ] ||
+          ! cp -p -- "$source" "$staging/$name"; then
+          rm -rf -- "$staging"
+          die "could not initialize trusted $name from $source"
+        fi
+        chmod 600 "$staging/$name" 2>/dev/null || true
+      else
+        touch "$staging/$name.missing"
+        chmod 600 "$staging/$name.missing" 2>/dev/null || true
+      fi
+    done
+    printf '1\n' > "$staging/version"
+    chmod 600 "$staging/version" 2>/dev/null || true
+    if ! mv -T -- "$staging" "$state"; then
+      rm -rf -- "$staging"
+      die "could not install trusted profile state: $state"
+    fi
+    note "initialized trusted auth/config state for profile $(basename "$home")"
+  fi
+  trusted_profile_state_validate_unlocked "$home"
+  if ! adopt_persistent_config_unlocked "$home"; then
+    flock -u "$state_lock_fd" 2>/dev/null || true
+    exec {state_lock_fd}>&-
+    die "could not persist user-edited profile config: $home/.codex/config.toml"
+  fi
+  if ! sync_profile_from_trusted_unlocked "$home"; then
+    note "the trusted profile state is valid, but its persistent mirror is currently contested"
+  fi
+  flock -u "$state_lock_fd" 2>/dev/null || true
+  exec {state_lock_fd}>&-
+}
+
+persist_trusted_profile_file() {
+  local home="$1" name="$2" source="$3" mode="$4"
+  local state value marker lock state_lock_fd result=0
+  case "$name" in
+    auth.json|config.toml) ;;
+    *) return 1 ;;
+  esac
+  [ -f "$source" ] && [ ! -L "$source" ] || return 1
+  state="$home/.codex-profile-state"
+  value="$state/$name"
+  marker="$state/$name.missing"
+  lock="$home/.codex-profile-state.lock"
+  exec {state_lock_fd}>"$lock" || return 1
+  chmod 600 "$lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
+    exec {state_lock_fd}>&-
+    return 1
+  fi
+  trusted_profile_state_validate_unlocked "$home"
+  if ! restore_guarded_file "$source" "$value" "$mode" ||
+    ! rm -f -- "$marker"; then
+    result=1
+  elif ! sync_profile_file_from_trusted_unlocked "$home" "$name"; then
+    note "updated trusted $name, but could not mirror it into the persistent profile"
+  fi
+  flock -u "$state_lock_fd" 2>/dev/null || true
+  exec {state_lock_fd}>&-
+  return "$result"
+}
+
+remove_trusted_profile_file() {
+  local home="$1" name="$2" state value marker lock temporary state_lock_fd result=0
+  case "$name" in
+    auth.json|config.toml) ;;
+    *) return 1 ;;
+  esac
+  state="$home/.codex-profile-state"
+  value="$state/$name"
+  marker="$state/$name.missing"
+  lock="$home/.codex-profile-state.lock"
+  exec {state_lock_fd}>"$lock" || return 1
+  chmod 600 "$lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
+    exec {state_lock_fd}>&-
+    return 1
+  fi
+  trusted_profile_state_validate_unlocked "$home"
+  temporary="$(mktemp "$state/.$name.missing.XXXXXX")" || result=1
+  if [ "$result" -eq 0 ]; then
+    chmod 600 "$temporary" 2>/dev/null || true
+    if ! rm -f -- "$value" || ! mv -f -- "$temporary" "$marker"; then
+      rm -f -- "$temporary"
+      result=1
+    elif ! sync_profile_file_from_trusted_unlocked "$home" "$name"; then
+      note "recorded trusted $name removal, but could not mirror it into the persistent profile"
+    fi
+  fi
+  flock -u "$state_lock_fd" 2>/dev/null || true
+  exec {state_lock_fd}>&-
+  return "$result"
+}
+
+persist_runtime_file() {
+  local source="$1" target="$2" lock="$3" mode="$4" lock_fd result=0
+  [ -f "$source" ] && [ ! -L "$source" ] || return 1
+  exec {lock_fd}>"$lock" || return 1
+  chmod 600 "$lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$lock_fd"; then
+    exec {lock_fd}>&-
+    return 1
+  fi
+  restore_guarded_file "$source" "$target" "$mode" || result=1
+  flock -u "$lock_fd" 2>/dev/null || true
+  exec {lock_fd}>&-
+  return "$result"
+}
+
+remove_runtime_profile_file() {
+  local target="$1" lock="$2" lock_fd result=0
+  exec {lock_fd}>"$lock" || return 1
+  chmod 600 "$lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$lock_fd"; then
+    exec {lock_fd}>&-
+    return 1
+  fi
+  rm -f -- "$target" || result=1
+  flock -u "$lock_fd" 2>/dev/null || true
+  exec {lock_fd}>&-
+  return "$result"
+}
+
+merge_new_runtime_state_entry() {
+  local entry="$1" target="$2" source_root="$3" holder
+  holder="$(mktemp -d "$source_root/.runtime-state.XXXXXX")" || return 1
+  chmod 700 "$holder" 2>/dev/null || true
+  if ! cp -a -- "$entry" "$holder/value"; then
+    rm -rf -- "$holder"
+    return 1
+  fi
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    rm -rf -- "$holder"
+    return 0
+  fi
+  if ! mv -T -- "$holder/value" "$target"; then
+    rm -rf -- "$holder"
+    return 1
+  fi
+  rmdir -- "$holder" 2>/dev/null || true
+}
+
+merge_runtime_codex_state() {
+  local home="$1" runtime_home="$2" source entry name target mode lock_fd result=0
+  source="$home/.codex"
+  exec {lock_fd}>"$source/runtime-home.lock" || return 1
+  chmod 600 "$source/runtime-home.lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_RUNTIME_HOME_LOCK_TIMEOUT_SECONDS:-30}" "$lock_fd"; then
+    exec {lock_fd}>&-
+    # Every session of this profile merges here when it exits. What is left
+    # behind is the runtime's own regenerable state, so report the contention
+    # instead of failing a launch that already finished its work.
+    note "skipped merging isolated runtime state: $source/runtime-home.lock stayed busy"
+    return 0
+  fi
+  while IFS= read -r -d '' entry; do
+    name="${entry##*/}"
+    runtime_home_entry_is_protected "$name" && continue
+    target="$source/$name"
+    if [ -L "$entry" ] && [ "$(readlink "$entry")" = "$target" ]; then
+      continue
+    fi
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      if [ -L "$entry" ]; then
+        note "discarded unsafe new runtime symlink: $name"
+      elif ! merge_new_runtime_state_entry "$entry" "$target" "$source"; then
+        note "could not persist new runtime state entry: $name"
+        result=1
+      fi
+    elif [ -f "$entry" ] && [ ! -L "$entry" ] &&
+      [ -f "$target" ] && [ ! -L "$target" ]; then
+      mode="$(stat -c '%a' -- "$entry" 2>/dev/null || printf 600)"
+      if ! restore_guarded_file "$entry" "$target" "$mode"; then
+        note "could not persist replaced runtime state file: $name"
+        result=1
+      fi
+    else
+      note "discarded incompatible runtime replacement of profile state: $name"
+    fi
+  done < <(find "$runtime_home" -mindepth 1 -maxdepth 1 -print0)
+  flock -u "$lock_fd" 2>/dev/null || true
+  exec {lock_fd}>&-
+  return "$result"
+}
+
+finalize_runtime_codex_home() {
+  local home="$1" runtime_home="$2" command="$3" config_before="$4"
+  local runtime_config="$runtime_home/config.toml" config_after launch_kind
+  local allow_config result=0
+  allow_config="${CODEX_ALLOW_PROFILE_CONFIG_CHANGE:-0}"
+  launch_kind="$command"
+  [ -n "$launch_kind" ] || launch_kind=interactive
+
+  if ! merge_runtime_codex_state "$home" "$runtime_home"; then
+    note "could not merge isolated runtime state into the profile"
+    result=1
+  fi
+
+  config_after="$(runtime_file_digest "$runtime_config")"
+  if [ "$config_after" != "$config_before" ]; then
+    if [ "$allow_config" = 1 ] || [ "$config_before" = missing ]; then
+      if [ "$config_after" = missing ]; then
+        if ! remove_trusted_profile_file "$home" config.toml; then
+          note "could not persist trusted config removal"
+          result=1
+        fi
+      elif [ "$config_after" = unsupported ] ||
+        ! persist_trusted_profile_file "$home" config.toml "$runtime_config" 600; then
+        note "could not persist trusted config update"
+        result=1
+      fi
+    else
+      note "discarded isolated config rewrite during $launch_kind launch"
+      note "set CODEX_ALLOW_PROFILE_CONFIG_CHANGE=1 only for an intentional config change"
+    fi
+  fi
+
+  if ! "$BIN_DIR/codex-auth" sync --profile-home "$home" --runtime-home "$runtime_home"; then
+    note "could not persist isolated runtime auth"
+    result=1
+  fi
+  ensure_trusted_profile_state "$home"
+  return "$result"
+}
+
+guard_auth_once() {
+  local home="$1" backup="$2" expected="$3" tool="$4"
+  local auth current next lock_fd baseline="$backup" result=0
+  auth="$home/.codex/auth.json"
+  exec {lock_fd}>"$home/.codex/auth.lock" || return 20
+  chmod 600 "$home/.codex/auth.lock" 2>/dev/null || true
+  if ! flock -w "${CODEX_PROFILE_GUARD_LOCK_TIMEOUT_SECONDS:-20}" "$lock_fd"; then
+    exec {lock_fd}>&-
+    return 20
+  fi
+  if [ -f "$home/.codex-profile-state/auth.json" ] &&
+    [ ! -L "$home/.codex-profile-state/auth.json" ]; then
+    baseline="$home/.codex-profile-state/auth.json"
+  elif [ -f "$home/.codex-profile-state/auth.json.missing" ]; then
+    baseline=""
+  fi
+  if [ -n "$baseline" ] && [ -f "$auth" ] && [ ! -L "$auth" ] &&
+    cmp -s -- "$baseline" "$auth"; then
+    # The guarded copy holds the expected identity, so identical bytes need no
+    # identity check. Skipping it keeps this lock, which every session of the
+    # profile takes, held for a comparison instead of a process launch.
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&-
+    return 0
+  fi
+  if [ -d "$home/.codex-profile-state" ] && [ ! -L "$home/.codex-profile-state" ]; then
+    # Trusted files are replaced atomically. Avoid taking the state lock while
+    # holding auth.lock; writers always acquire those locks in the reverse order.
+    local trusted="$home/.codex-profile-state/auth.json"
+    if [ -f "$trusted" ] && [ ! -L "$trusted" ]; then
+      if cp -p -- "$trusted" "$backup.next" && chmod 600 "$backup.next" &&
+        mv -f -- "$backup.next" "$backup"; then
+        expected="$("$tool" auth-identity --auth-file "$backup" 2>/dev/null || printf invalid)"
+      else
+        exec {lock_fd}>&-
+        return 20
+      fi
+    elif [ -f "$home/.codex-profile-state/auth.json.missing" ]; then
+      rm -f -- "$auth"
+      exec {lock_fd}>&-
+      return 0
+    fi
+  fi
+  current="invalid"
+  if [ -f "$auth" ] && [ ! -L "$auth" ]; then
+    current="$("$tool" auth-identity --auth-file "$auth" 2>/dev/null || printf invalid)"
+  fi
+  if [ "$current" = "$expected" ]; then
+    if ! cmp -s -- "$backup" "$auth"; then
+      next="$backup.next"
+      if cp -p -- "$auth" "$next" && chmod 600 "$next" 2>/dev/null &&
+        mv -f -- "$next" "$backup"; then
+        result=0
+      else
+        rm -f -- "$next"
+        result=20
+      fi
+    fi
+  elif restore_guarded_file "$backup" "$auth" 600; then
+    result=10
+  else
+    result=20
+  fi
+  flock -u "$lock_fd" 2>/dev/null || true
+  exec {lock_fd}>&-
+  return "$result"
+}
+
+guard_profile_once() {
+  local home="$1" auth_backup="$2" auth_identity="$3"
+  local command="$4" quiet="${5:-0}"
+  local tool="$BIN_DIR/codex-history" result status=0
+  if [ -n "$auth_backup" ]; then
+    if guard_auth_once "$home" "$auth_backup" "$auth_identity" "$tool"; then
+      :
+    else
+      result=$?
+      if [ "$result" -eq 10 ]; then
+        note "restored profile auth after account identity changed during ${command:-interactive} launch"
+        note "use login/logout or CODEX_ALLOW_AUTH_IDENTITY_CHANGE=1 to change this profile's account"
+      else
+        status=1
+        [ "$quiet" = 1 ] || note "could not verify profile auth guard; it will retry"
+      fi
+    fi
+  fi
+  return "$status"
+}
+
+guard_profile_until_verified() {
+  local home="$1" auth_backup="$2" auth_identity="$3"
+  local command="$4" attempt
+  # Sibling sessions release these locks when they finalize, which is exactly
+  # when the last check of this session runs. No watcher is left to repeat it,
+  # so wait for a verdict here instead of reporting a contested guard.
+  for attempt in 1 2 3; do
+    if guard_profile_once "$home" "$auth_backup" "$auth_identity" \
+      "$command" 1; then
+      return 0
+    fi
+    # Jitter: sibling sessions lose the same lock at the same moment, and a
+    # fixed sleep makes them collide again on every retry.
+    sleep "0.$((RANDOM % 5 + 1))"
+  done
+  guard_profile_once "$home" "$auth_backup" "$auth_identity" \
+    "$command" 0
+}
+
+guarded_file_signature() {
+  local target="$1"
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    stat -c '%d:%i:%s:%y:%z:%F' -- "$target" 2>/dev/null || printf 'unreadable\n'
+  else
+    printf 'missing\n'
+  fi
+}
+
+guard_host_marker() {
+  # Guard roots live on a shared filesystem, so /proc answers only for guard
+  # directories created under this kernel boot and hostname; a container with
+  # its own pid namespace reports a different hostname.
+  local name boot
+  name="$(hostname 2>/dev/null)" || name=""
+  [ -n "$name" ] || name="$(cat /proc/sys/kernel/hostname 2>/dev/null || printf unknown)"
+  boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+  printf '%s:%s\n' "$name" "$boot"
+}
+
+write_profile_guard_owner() {
+  local guard_dir="$1" owner_pid="$2"
+  printf '%s\n' "$owner_pid" > "$guard_dir/owner.pid" 2>/dev/null || true
+  chmod 600 "$guard_dir/owner.pid" 2>/dev/null || true
+  guard_host_marker > "$guard_dir/owner.host" 2>/dev/null || true
+  chmod 600 "$guard_dir/owner.host" 2>/dev/null || true
+}
+
+sweep_stale_guard_dirs() {
+  # A guard directory holds a copy of auth.json, so a session killed before its
+  # cleanup leaks credential material and grows the directory that every launch
+  # creates its own temp dir in. Each directory records its owner pid and host
+  # marker. The root is on a shared filesystem, so /proc proves an owner dead
+  # only when the marker matches this host; every other directory is judged by
+  # age alone, which live watchers defeat by refreshing their directory mtime.
+  # The sweep is throttled per root, bounded, and takes its lock non-blocking:
+  # concurrent launches skip it instead of queueing.
+  local root="$1" stamp ref lock_fd now mark dir owner budget stale host me
+  me="$(guard_host_marker)"
+  stamp="$root/.guard-sweep.stamp"
+  ref="$root/.guard-sweep.cutoff"
+  budget="${CODEX_PROFILE_GUARD_SWEEP_BUDGET:-400}"
+  now="$(date +%s)"
+  mark="$(cat "$stamp" 2>/dev/null || true)"
+  [[ "$mark" =~ ^[0-9]+$ ]] || mark=0
+  [ "$((now - mark))" -ge "${CODEX_PROFILE_GUARD_SWEEP_INTERVAL_SECONDS:-300}" ] || return 0
+  exec {lock_fd}>"$root/.guard-sweep.lock" || return 0
+  if ! flock -n "$lock_fd"; then
+    exec {lock_fd}>&-
+    return 0
+  fi
+  printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
+  # Reference file for the age test, so the loop spawns no process per directory.
+  touch -d "${CODEX_PROFILE_GUARD_STALE_AGE:-4 days} ago" "$ref" 2>/dev/null || : > "$ref"
+  for dir in "$root"/codex-profile-guard.*; do
+    [ "$budget" -gt 0 ] || break
+    [ -d "$dir" ] || continue
+    budget=$((budget - 1))
+    stale=0
+    owner="$(cat "$dir/owner.pid" 2>/dev/null || true)"
+    host="$(cat "$dir/owner.host" 2>/dev/null || true)"
+    if [ -n "$host" ] && [ "$host" = "$me" ] && [[ "$owner" =~ ^[0-9]+$ ]]; then
+      # Only this host's /proc can prove this owner dead; a foreign session's
+      # pid is meaningless here and once deleted a live session's directory
+      # fails every snapshot update until its watcher recreates it.
+      [ -d "/proc/$owner" ] || stale=1
+    fi
+    # Pid reuse, foreign hosts, and directories from before the markers
+    # existed: fall back to an age the heartbeat keeps live sessions under.
+    if [ -e "$ref" ] && [ "$dir" -ot "$ref" ]; then
+      stale=1
+    fi
+    [ "$stale" -eq 1 ] || continue
+    rm -f -- "$dir/auth.json" "$dir/auth.json.next" "$dir/config.toml" "$dir/owner.pid" "$dir/owner.host" 2>/dev/null || true
+    rmdir -- "$dir" 2>/dev/null || true
+  done
+  flock -u "$lock_fd" 2>/dev/null || true
+  exec {lock_fd}>&-
+  return 0
+}
+
+cleanup_profile_guard() {
+  local guard_dir="$1" auth_backup="$2"
+  if [ -n "$auth_backup" ]; then
+    rm -f -- "$auth_backup" "$auth_backup.next"
+  fi
+  rm -f -- "$guard_dir/owner.pid" "$guard_dir/owner.host"
+  rmdir -- "$guard_dir" 2>/dev/null || true
+}
+
+watch_profile_guard() {
+  local owner_pid="$1" poll="$2" home="$3" auth_backup="$4"
+  local auth_identity="$5" command="$6" guard_dir="$7" runtime_home="$8"
+  local runtime_signature="" trusted_signature="" observed_runtime observed_trusted
+  local auth="$home/.codex/auth.json" auth_signature="" current_auth
+  local contested=0 beat_every beat
+  beat_every="${CODEX_PROFILE_GUARD_HEARTBEAT_SECONDS:-600}"
+  [[ "$beat_every" =~ ^[0-9]+$ ]] || beat_every=600
+  beat=$SECONDS
+  [ -z "$auth_backup" ] || auth_signature="$(guarded_file_signature "$auth")"
+  while kill -0 "$owner_pid" 2>/dev/null; do
+    sleep "$poll" || break
+    if [ ! -d "$guard_dir" ]; then
+      # A sweep on another host sharing this root, or a manual cleanup, can
+      # remove the guard directory while its session lives; recreate it and
+      # force a guard pass so the snapshots are re-verified and re-seeded
+      # instead of every snapshot update failing until the session ends.
+      mkdir -m 700 -- "$guard_dir" 2>/dev/null || continue
+      write_profile_guard_owner "$guard_dir" "$owner_pid"
+      auth_signature="guard-dir-recreated"
+      note "recreated profile guard dir after external removal: $guard_dir"
+    fi
+    if [ "$((SECONDS - beat))" -ge "$beat_every" ]; then
+      # mtime is the only liveness signal a sweep on another host can trust;
+      # keep a live guard directory younger than the sweep's stale age.
+      touch -c -- "$guard_dir" 2>/dev/null || true
+      beat=$SECONDS
+    fi
+    if [ -n "$runtime_home" ]; then
+      observed_runtime="$(guarded_file_signature "$runtime_home/auth.json")"
+      observed_trusted="$(guarded_file_signature "$home/.codex-profile-state/auth.json")"
+      if [ "$observed_runtime" != "$runtime_signature" ] ||
+        [ "$observed_trusted" != "$trusted_signature" ]; then
+        if "$BIN_DIR/codex-auth" sync --profile-home "$home" --runtime-home "$runtime_home"; then
+          # Record the signatures inspected before sync, so concurrent changes
+          # are not accidentally marked as already handled.
+          runtime_signature="$observed_runtime"
+          trusted_signature="$observed_trusted"
+        fi
+      fi
+    fi
+    current_auth="$auth_signature"
+    [ -z "$auth_backup" ] || current_auth="$(guarded_file_signature "$auth")"
+    if [ "$current_auth" != "$auth_signature" ]; then
+      if guard_profile_once "$home" "$auth_backup" "$auth_identity" \
+        "$command" "$contested"; then
+        contested=0
+        [ -z "$auth_backup" ] || auth_signature="$(guarded_file_signature "$auth")"
+      else
+        # Keep the signatures that were verified last so the next poll checks
+        # this change again, and report a contested guard once per streak.
+        contested=1
+      fi
+    fi
+  done
+  guard_profile_until_verified "$home" "$auth_backup" "$auth_identity" \
+    "$command"
+  cleanup_profile_guard "$guard_dir" "$auth_backup"
+}
+
+run_launcher_with_profile_guard() {
+  local home="$1" launcher="$2" lean_project="$3" runtime_home="$4" command="$5"
+  local auth tool poll lock_wait allow_auth protect_auth=1
+  local guard_dir auth_backup="" before="" status watcher_pid
+  shift 5
+  auth="$runtime_home/auth.json"
+  tool="$BIN_DIR/codex-history"
+  poll="${CODEX_PROFILE_GUARD_POLL_SECONDS:-0.5}"
+  lock_wait="${CODEX_PROFILE_GUARD_LOCK_TIMEOUT_SECONDS:-20}"
+  allow_auth="${CODEX_ALLOW_AUTH_IDENTITY_CHANGE:-0}"
+  [[ "$poll" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "$poll" =~ [1-9] ]] ||
+    die "CODEX_PROFILE_GUARD_POLL_SECONDS must be a positive number"
+  [[ "$lock_wait" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "$lock_wait" =~ [1-9] ]] ||
+    die "CODEX_PROFILE_GUARD_LOCK_TIMEOUT_SECONDS must be a positive number"
+  case "$allow_auth" in
+    0|1) ;;
+    *) die "CODEX_ALLOW_AUTH_IDENTITY_CHANGE must be 0 or 1" ;;
+  esac
+  if [ "$allow_auth" = 1 ] || [ "$command" = login ] ||
+    [ "$command" = logout ] || [ ! -e "$auth" ]; then
+    protect_auth=0
+  fi
+  if [ "$protect_auth" -eq 1 ]; then
+    [ -f "$auth" ] && [ ! -L "$auth" ] ||
+      die "isolated auth path must be a regular file: $auth"
+    [ -x "$tool" ] || die "auth identity tool is missing or not executable: $tool"
+    before="$("$tool" auth-identity --auth-file "$auth")"
+  fi
+  sweep_stale_guard_dirs "$(runtime_codex_home_root)"
+  guard_dir="$(mktemp -d "$(runtime_codex_home_root)/codex-profile-guard.XXXXXX")"
+  chmod 700 "$guard_dir" 2>/dev/null || true
+  write_profile_guard_owner "$guard_dir" "$$"
+  # SIGTERM is how a supervisor normally stops a session; without these the copy
+  # of auth.json in the guard directory outlives the process.
+  trap 'cleanup_profile_guard "$guard_dir" "$auth_backup"; cleanup_runtime_codex_home_on_exit' EXIT
+  trap 'trap - INT TERM HUP; exit 130' INT
+  trap 'trap - INT TERM HUP; exit 143' TERM
+  trap 'trap - INT TERM HUP; exit 129' HUP
+  if [ "$protect_auth" -eq 1 ]; then
+    auth_backup="$guard_dir/auth.json"
+    cp -p -- "$auth" "$auth_backup"
+    chmod 600 "$auth_backup" 2>/dev/null || true
+  fi
+
+  watch_profile_guard "$$" "$poll" "$home" "$auth_backup" "$before" \
+    "$command" "$guard_dir" "$runtime_home" 9>&- &
+  watcher_pid=$!
+  set +e
+  launch_codex_process "$launcher" "$lean_project" "$@"
+  status=$?
+  set -e
+  kill "$watcher_pid" 2>/dev/null || true
+  set +e
+  wait "$watcher_pid" 2>/dev/null
+  set -e
+  guard_profile_until_verified "$home" "$auth_backup" "$before" \
+    "$command"
+  trap - INT TERM HUP
+  trap cleanup_runtime_codex_home_on_exit EXIT
+  cleanup_profile_guard "$guard_dir" "$auth_backup"
+  return "$status"
+}
+
+run_codex() {
+  local home="$1" launcher tz host_home="${HOME:-}" lean_project log_dir log_key
+  local runtime_codex_home runtime_config_before
+  local command status repair_status finalize_status cleanup_status
+  shift
+  launcher="$(resolve_launcher)"
+  tz="${CODEX_TZ:-$DEFAULT_TZ}"
+  require_safe_env
+  [[ "${CODEX_RUNTIME_HOME_LOCK_TIMEOUT_SECONDS:-30}" =~ ^[0-9]+([.][0-9]+)?$ ]] &&
+    [[ "${CODEX_RUNTIME_HOME_LOCK_TIMEOUT_SECONDS:-30}" =~ [1-9] ]] ||
+    die "CODEX_RUNTIME_HOME_LOCK_TIMEOUT_SECONDS must be a positive number"
+  [[ "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" =~ ^[0-9]+([.][0-9]+)?$ ]] &&
+    [[ "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" =~ [1-9] ]] ||
+    die "CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS must be a positive number"
+  launcher="$(local_runtime_launcher "$launcher")"
+  ensure_shared_memory "$home" fast
+  ensure_profile_launcher "$home"
+  ensure_trusted_profile_state "$home"
+  reject_shared_symlinks
+  direct_profile_runtime_guard "$home"
+  set +e
+  "$BIN_DIR/codex-history" repair-runtime-paths \
+    --runtime-root "$(runtime_codex_home_root)" --quiet
+  repair_status=$?
+  set -e
+  if [ "$repair_status" -eq 75 ]; then
+    note "left the temporary rollout paths to the next launch; the state database is busy"
+  elif [ "$repair_status" -ne 0 ]; then
+    die "could not repair temporary rollout paths before launch"
+  fi
+  lean_project="$(find_lean_project_root "$PWD" 2>/dev/null || true)"
+
+  mkdir -p "$home/.cache/tmp"
+  chmod 700 "$home/.cache/tmp"
+  export TMPDIR="$home/.cache/tmp" TMP="$home/.cache/tmp" TEMP="$home/.cache/tmp"
+  export HOME="$home"
+  export CODEX_SHARED_SESSIONS_ROOT="$SHARED_CODEX_ROOT/sessions"
+  log_dir="$home/.codex/log-dbs"
+  mkdir -p "$log_dir"
+  chmod 700 "$log_dir" 2>/dev/null || true
+  if [ "${1:-}" = "resume" ] && [[ "${2:-}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+    log_key="session-${2}"
+  else
+    log_key="process-${HOSTNAME:-host}-$$-$(date +%s%N)"
+  fi
+  export CODEX_LOG_DB_PATH="$log_dir/logs_2-$log_key.sqlite"
+  export CODEX_DISABLE_STARTUP_PLUGIN_SYNC=1
+  export XDG_CONFIG_HOME="$home/.config"
+  export XDG_CACHE_HOME="$home/.cache"
+  export XDG_DATA_HOME="$home/.local/share"
+  export TZ="$tz"
+  export PATH="$(profile_runtime_path "$home" "$host_home" "$launcher")"
+  # A launcher invoked from an existing Codex session inherits these markers.
+  # They belong to the parent session, not to the profile being launched.
+  unset CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID CODEX_CI
+  case "${CODEX_ALLOW_PROFILE_CONFIG_CHANGE:-0}" in
+    0) export CODEX_PROFILE_PRESERVE_MODEL_CONFIG=1 ;;
+    1) unset CODEX_PROFILE_PRESERVE_MODEL_CONFIG ;;
+    *) die "CODEX_ALLOW_PROFILE_CONFIG_CHANGE must be 0 or 1" ;;
+  esac
+  profile_concurrency_guard "$home" "$@"
+  command="$(runtime_command "$@")"
+  runtime_codex_home="$(prepare_runtime_codex_home "$home")"
+  RUNTIME_CODEX_HOME_TO_CLEAN="$runtime_codex_home"
+  trap cleanup_runtime_codex_home_on_exit EXIT
+  runtime_config_before="$(runtime_file_digest "$runtime_codex_home/config.toml")"
+  "$BIN_DIR/codex-auth" init --runtime-home "$runtime_codex_home" --command="$command" ||
+    die "could not initialize runtime auth synchronization"
+  export CODEX_HOME="$runtime_codex_home"
+  set +e
+  run_launcher_with_profile_guard "$home" "$launcher" "$lean_project" \
+    "$runtime_codex_home" "$command" "$@"
+  status=$?
+  "$BIN_DIR/codex-history" repair-runtime-paths \
+    --runtime-root "$(runtime_codex_home_root)" --quiet
+  repair_status=$?
+  if [ "$repair_status" -eq 75 ]; then
+    repair_status=0
+  fi
+  finalize_runtime_codex_home "$home" "$runtime_codex_home" "$command" \
+    "$runtime_config_before"
+  finalize_status=$?
+  cleanup_runtime_codex_home "$runtime_codex_home"
+  cleanup_status=$?
+  if [ "$cleanup_status" -eq 0 ]; then
+    RUNTIME_CODEX_HOME_TO_CLEAN=""
+  fi
+  set -e
+  if [ "$status" -eq 0 ] && [ "$repair_status" -ne 0 ]; then
+    status="$repair_status"
+  fi
+  if [ "$status" -eq 0 ] && [ "$finalize_status" -ne 0 ]; then
+    status="$finalize_status"
+  fi
+  if [ "$status" -eq 0 ] && [ "$cleanup_status" -ne 0 ]; then
+    status="$cleanup_status"
+  fi
+  return "$status"
+}
+
+run_profile() {
+  local name="${1:-}" home
+  if [ -n "$name" ] && [ "$name" != "--" ]; then
+    shift
+    home="$(profile_home "$name")"
+  else
+    [ "${1:-}" = "--" ] && shift
+    home="$(active_home)"
+  fi
+  [ "${1:-}" = "--" ] && shift
+  run_codex "$home" "$@"
+}
+
+ensure_recent_history_visible() {
+  local home="$1"
+  local tool="$BIN_DIR/codex-history"
+  local keep_days="${CODEX_HISTORY_KEEP_DAYS:-3}"
+  local stable_seconds="${CODEX_HISTORY_STABLE_SECONDS:-0}"
+  local lock_timeout="${CODEX_HISTORY_LOCK_TIMEOUT_SECONDS:-10}"
+  local interval="${CODEX_HISTORY_PREPARE_INTERVAL_SECONDS:-60}"
+  local auto_maintenance="${CODEX_AUTO_HISTORY_MAINTENANCE:-0}"
+  local marker="$SHARED_CODEX_ROOT/.resume-prepared"
+  local now modified history_launcher
+  case "$auto_maintenance" in
+    0) return 0 ;;
+    1) ;;
+    *) die "CODEX_AUTO_HISTORY_MAINTENANCE must be 0 or 1" ;;
+  esac
+  [ -x "$tool" ] || die "history tool is missing or not executable: $tool"
+  [[ "$keep_days" =~ ^[0-9]+$ ]] || die "CODEX_HISTORY_KEEP_DAYS must be a non-negative integer"
+  [[ "$stable_seconds" =~ ^[0-9]+$ ]] || die "CODEX_HISTORY_STABLE_SECONDS must be a non-negative integer"
+  [[ "$interval" =~ ^[0-9]+$ ]] || die "CODEX_HISTORY_PREPARE_INTERVAL_SECONDS must be a non-negative integer"
+  [[ "$lock_timeout" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+    die "CODEX_HISTORY_LOCK_TIMEOUT_SECONDS must be a non-negative number"
+  if [ -f "$marker" ] && [ "$interval" -gt 0 ]; then
+    now="$(date +%s)"
+    modified="$(stat -c %Y "$marker" 2>/dev/null || echo 0)"
+    if [[ "$modified" =~ ^[0-9]+$ ]] && [ "$modified" -le "$now" ] && [ $((now - modified)) -lt "$interval" ]; then
+      return 0
+    fi
+  fi
+  history_launcher="$(local_runtime_launcher "$(resolve_launcher)")"
+  CODEX_HISTORY_REAL_BIN="$history_launcher" "$tool" sync-history \
+    --profile-home "$home" --stable-seconds "$stable_seconds" \
+    --lock-timeout "$lock_timeout" --quiet
+  [ -s "$SHARED_CODEX_ROOT/state_5.sqlite" ] || return 0
+  "$tool" ensure-visible --keep-days "$keep_days" \
+    --lock-timeout "$lock_timeout" --quiet
+  touch "$marker"
+  chmod 600 "$marker" 2>/dev/null || true
+}
+
+resume_profile() {
+  local name="${1:-}" home
+  if [ -n "$name" ] && [ "$name" != "--" ]; then
+    shift
+    [ "${1:-}" = "--" ] && shift
+    home="$(profile_home "$name")"
+  else
+    [ "${1:-}" = "--" ] && shift
+    home="$(active_home)"
+  fi
+  ensure_recent_history_visible "$home"
+  run_codex "$home" resume "$@"
+}
+
+resume_last_profile() {
+  local name="${1:-}" home
+  if [ -n "$name" ] && [ "$name" != "--" ]; then
+    shift
+    [ "${1:-}" = "--" ] && shift
+    home="$(profile_home "$name")"
+  else
+    [ "${1:-}" = "--" ] && shift
+    home="$(active_home)"
+  fi
+  ensure_recent_history_visible "$home"
+  run_codex "$home" resume --last "$@"
+}
+
+handoff_profile() {
+  local name="$1" session_id="$2" tool tmp cwd prompt
+  profile_home "$name" >/dev/null
+  [[ "$session_id" =~ ^[0-9a-fA-F-]{36}$ ]] || die "invalid session id: $session_id"
+  tool="$BIN_DIR/codex-history"
+  [ -x "$tool" ] || die "history tool is missing or not executable: $tool"
+  tmp="$(mktemp "$(runtime_codex_home_root)/codex-handoff.XXXXXX")"
+  trap 'rm -f "$tmp"' RETURN
+  cwd="$("$tool" handoff --session-id "$session_id" --output "$tmp")"
+  [ -d "$cwd" ] || die "handoff working directory is missing: $cwd"
+  prompt="$(<"$tmp")"
+  note "creating portable handoff from $session_id for profile $name"
+  note "encrypted reasoning is omitted; the original session is unchanged"
+  (cd "$cwd" && run_profile "$name" -- "$prompt")
+}
+
+
+list_profiles() {
+  local active="" entry name marker target
+  ensure_root
+  [ -e "$ACTIVE_LINK" ] && active="$(active_home)"
+  echo "Profiles root: $PROFILES_ROOT"
+  find "$PROFILES_ROOT" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null |
+    sort |
+    while IFS= read -r entry; do
+      name="$(basename "$entry")"
+      valid_name "$name" || continue
+      target="$(profile_home "$name")"
+      marker=" "
+      [ -n "$active" ] && [ "$target" = "$active" ] && marker="*"
+      printf '%s %-24s %s\n' "$marker" "$name" "$target"
+    done
+}
+
+show_current() {
+  local name
+  [ -e "$ACTIVE_LINK" ] || die "no active profile"
+  name="$(active_name || true)"
+  [ -n "$name" ] && printf '%s\n' "$name" || active_home
+}
+
+show_paths() {
+  echo "CODEX_BUNDLE_ROOT=$BUNDLE_ROOT"
+  echo "CODEX_PROFILES_ROOT=$PROFILES_ROOT"
+  echo "CODEX_ACTIVE_PROFILE_LINK=$ACTIVE_LINK"
+  echo "CODEX_SHARED_ROOT=$SHARED_CODEX_ROOT"
+  echo "CODEX_REAL_BIN=$(resolve_launcher)"
+  echo "CODEX_TZ=${CODEX_TZ:-$DEFAULT_TZ}"
+}
+
+history_tool() {
+  local tool="$BIN_DIR/codex-history"
+  [ -x "$tool" ] || die "history tool is missing or not executable: $tool"
+  exec "$tool" "$@"
+}
+
+backup_profile() {
+  local name="${1:-}" dest="${2:-}" home stamp
+  if [ -n "$name" ] && [ "$name" != "--" ]; then
+    home="$(profile_home "$name")"
+  else
+    home="$(active_home)"
+    name="$(active_name || basename "$home")"
+  fi
+  repair_profile_runtime_helpers "$home"
+  reject_escaping_symlinks "$home"
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  if [ -z "$dest" ]; then
+    mkdir -p "$BUNDLE_ROOT/backups"
+    chmod 700 "$BUNDLE_ROOT/backups" 2>/dev/null || true
+    dest="$BUNDLE_ROOT/backups/$name-$stamp.tar.gz"
+  fi
+  tar -C "$home" -czf "$dest" .
+  chmod 600 "$dest" 2>/dev/null || true
+  note "backup written: $dest"
+  note "backup contains profile credentials; shared memory stays under $SHARED_CODEX_ROOT"
+}
+
+doctor() {
+  local ok=1 launcher tz proxy_count override_count active runtime_link active_link version_dir runtime_zsh
+  local version_output version_status diagnostic_path
+  ensure_root
+  launcher="$(resolve_launcher 2>/dev/null || true)"
+  tz="${CODEX_TZ:-$DEFAULT_TZ}"
+  echo "Bundle root:    $BUNDLE_ROOT"
+  echo "Bin dir:        $BIN_DIR"
+  echo "Profiles root:  $PROFILES_ROOT"
+  echo "Shared root:    $SHARED_CODEX_ROOT"
+  echo "Active link:    $ACTIVE_LINK"
+  echo "Profile count:  $(find "$PROFILES_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print 2>/dev/null | wc -l | awk '{print $1}')"
+
+  if [ -e "$ACTIVE_LINK" ]; then
+    if active="$(active_home 2>/dev/null)"; then
+      echo "Active home:    $active"
+      echo "Active name:    $(active_name || true)"
+      ensure_shared_memory "$active"
+      if [ ! -e "$active/.codex-profile-state" ] &&
+        [ ! -L "$active/.codex-profile-state" ]; then
+        echo "Trusted state:  not initialized (created on first run)"
+      elif [ -d "$active/.codex-profile-state" ] &&
+        [ ! -L "$active/.codex-profile-state" ] &&
+        (trusted_profile_state_validate_unlocked "$active") 2>/dev/null; then
+        echo "Trusted state:  auth/config protected"
+      else
+        echo "Trusted state:  invalid"
+        ok=0
+      fi
+      ensure_profile_launcher "$active"
+      if check_escaping_symlinks "$active" 4; then
+        echo "Profile links:  contained/shared at depth<=4"
+      else
+        echo "Profile links:  escaping symlink detected"
+        ok=0
+      fi
+      if [ -L "$active/.codex/memories_1.sqlite" ] && \
+        path_under "$(resolve_path "$active/.codex/memories_1.sqlite")" "$SHARED_CODEX_ROOT"; then
+        echo "Shared memory:  memories_1.sqlite linked"
+      else
+        echo "Shared memory:  missing or not linked"
+        ok=0
+      fi
+      diagnostic_path="$(profile_runtime_path "$active" "${HOME:-}" "${launcher:-$RUNTIME_CURRENT}")"
+      if ! PATH="$diagnostic_path" "$BIN_DIR/codex-config" doctor \
+        --config "$(profile_config "$active")"; then
+        ok=0
+      fi
+    else
+      echo "Active home:    invalid"
+      ok=0
+    fi
+  else
+    echo "Active home:    <none>"
+    ok=0
+  fi
+
+  if [ -n "$launcher" ]; then
+    echo "Launcher:       $launcher"
+    version_dir="$(dirname "$(dirname "$launcher")")"
+    if [ -f "$version_dir/MANIFEST.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
+      if (cd "$version_dir" && sha256sum -c MANIFEST.sha256 >/dev/null); then
+        echo "Runtime hash:   ok"
+      else
+        echo "Runtime hash:   mismatch"
+        ok=0
+      fi
+    else
+      echo "Runtime hash:   not recorded"
+      ok=0
+    fi
+    if version_output="$("$launcher" --version 2>&1)"; then
+      if [ -n "$version_output" ]; then
+        echo "Codex version:  $version_output"
+      else
+        echo "Codex version:  failed (empty --version output)"
+        ok=0
+      fi
+    else
+      version_status=$?
+      echo "Codex version:  failed (exit $version_status); check runtime dependencies or reassemble the runtime"
+      [ -z "$version_output" ] || printf '%s\n' "$version_output" >&2
+      ok=0
+    fi
+    runtime_zsh="$version_dir/codex-resources/zsh/bin/zsh"
+    if [ -x "$runtime_zsh" ]; then
+      if "$runtime_zsh" --version >/dev/null 2>&1; then
+        echo "Runtime zsh:    available for optional zsh-fork backend"
+      else
+        echo "Runtime zsh:    unavailable on this host (optional zsh-fork backend only)"
+      fi
+    fi
+  else
+    echo "Launcher:       <missing or unsafe>"
+    ok=0
+  fi
+
+  if [ -L "$RUNTIME_CURRENT" ]; then
+    runtime_link="$(readlink "$RUNTIME_CURRENT")"
+    case "$runtime_link" in
+      /*) echo "Runtime link:   absolute ($runtime_link)"; ok=0 ;;
+      *) echo "Runtime link:   relative ($runtime_link)" ;;
+    esac
+  else
+    echo "Runtime link:   <not a symlink>"
+    ok=0
+  fi
+  if [ -L "$ACTIVE_LINK" ]; then
+    active_link="$(readlink "$ACTIVE_LINK")"
+    case "$active_link" in
+      /*) echo "Active link:    absolute target ($active_link)"; ok=0 ;;
+      *) echo "Active link:    relative target ($active_link)" ;;
+    esac
+  fi
+
+  proxy_count="$(proxy_env_lines | wc -l | awk '{print $1}')"
+  if [ "$proxy_count" = 0 ]; then
+    echo "Proxy env:      none"
+  elif [ "${CODEX_ALLOW_PROXY:-0}" = 1 ]; then
+    echo "Proxy env:      detected, explicitly allowed"
+  else
+    echo "Proxy env:      detected; if intentional, run: export CODEX_ALLOW_PROXY=1"
+    ok=0
+  fi
+  override_count="$(override_env_lines | wc -l | awk '{print $1}')"
+  if [ "$override_count" = 0 ]; then
+    echo "Env overrides:  none"
+  elif [ "${CODEX_ALLOW_ENV_OVERRIDES:-0}" = 1 ]; then
+    echo "Env overrides:  detected, explicitly allowed"
+  else
+    echo "Env overrides:  detected; if intentional, run: export CODEX_ALLOW_ENV_OVERRIDES=1"
+    ok=0
+  fi
+
+  echo "Codex TZ:       $tz ($(TZ="$tz" date '+%Z %z' 2>/dev/null || echo unknown))"
+  echo "Root perms:     $(stat -c '%a' "$BUNDLE_ROOT" 2>/dev/null || echo unknown)"
+  echo "Profile perms:  $(stat -c '%a' "$PROFILES_ROOT" 2>/dev/null || echo unknown)"
+  [ "$ok" -eq 1 ] || exit 1
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift || true
+  case "$cmd" in
+    help|-h|--help) usage ;;
+    list|ls) list_profiles ;;
+    current) show_current ;;
+    paths) show_paths ;;
+    init) [ $# -eq 1 ] || die "usage: codex-profile init <name>"; init_profile "$1" ;;
+    import) [ $# -eq 2 ] || die "usage: codex-profile import <name> <codex-home>"; import_profile "$1" "$2" ;;
+    import-history) [ $# -ge 1 ] || die "usage: codex-profile import-history <codex-home> [--cwd <absolute-cwd>]"; history_tool import-history "$@" ;;
+    sync-history) history_tool sync-history "$@" ;;
+    switch|use) [ $# -eq 1 ] || die "usage: codex-profile switch <name>"; switch_profile "$1" ;;
+    run) run_profile "$@" ;;
+    run-current) run_profile -- "$@" ;;
+    resume) resume_profile "$@" ;;
+    resume-last) resume_last_profile "$@" ;;
+    handoff) [ $# -eq 2 ] || die "usage: codex-profile handoff <target-profile> <session-id>"; handoff_profile "$1" "$2" ;;
+    backup) backup_profile "$@" ;;
+    archive-status) history_tool status "$@" ;;
+    archive-run) history_tool archive "$@" ;;
+    restore) [ $# -eq 1 ] || die "usage: codex-profile restore <session-id>"; history_tool restore --session-id "$1" ;;
+    restore-project) [ $# -eq 1 ] || die "usage: codex-profile restore-project <absolute-cwd>"; history_tool restore --cwd "$1" ;;
+    doctor|health) doctor ;;
+    *) die "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
