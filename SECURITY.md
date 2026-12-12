@@ -37,7 +37,8 @@ for the allowlisted state names. Other profile symlinks must remain in the
 profile, except the allowlisted launcher link to the bundled runtime and uv's
 cached `bin/python*` links below profile-local `.cache/uv` or `.codex/uv_cache`
 when they resolve to executable system Python interpreters under `/usr/bin` or
-`/usr/local/bin`. Profile-local `.local/bin/python*` links may also resolve to
+`/usr/local/bin`. macOS also recognizes specific Python framework, developer
+tools and Homebrew interpreter paths. Profile-local `.local/bin/python*` links may also resolve to
 executable `python*` files within the workspace containing the bundle (its parent
 directory). Shared state itself may not link outside its root.
 
@@ -50,7 +51,14 @@ can read all shared conversations and memories. Keep the entire bundle private.
 
 ## Runtime integrity
 
-`runtime/codex/current` is a relative link into `runtime/codex/versions/`.
+Macs install the official npm platform archive and the uv PyPI wheel for
+the host CPU. SHA-256 values are pinned in `lib/macos_runtime.py`. Extraction
+accepts regular Codex files and the two uv executables. A failed download
+or probe leaves the previous selection intact. Each architecture has a
+separate relative selector under `runtime/codex/`. macOS uses the system
+Bash, Python advisory locks and the system process table.
+
+On Linux, `runtime/codex/current` is a relative link into `runtime/codex/versions/`.
 `doctor` reconstructs a missing runtime from tracked parts, verifies the archive
 SHA-256, verifies every extracted runtime component, and rejects an escaping
 runtime link. `CODEX_REAL_BIN` is accepted only within the runtime root unless

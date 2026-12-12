@@ -13,11 +13,17 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
+
+if sys.platform == "darwin":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+    import macos_runtime
+    import macos_tools
 
 
 DEFAULT_MAX_BYTES = None
@@ -288,6 +294,8 @@ def register_history_source(shared: Path, source_home: Path, cwd: str | None) ->
 
 
 def open_regular_file_keys() -> set[tuple[int, int]]:
+    if sys.platform == "darwin":
+        return macos_tools.open_file_keys()
     keys = set()
     proc = Path("/proc")
     if not proc.is_dir():
@@ -724,11 +732,12 @@ def scan_shared_history(
     if not cwds:
         return
     launcher_override = os.environ.get("CODEX_HISTORY_REAL_BIN")
-    launcher = (
-        Path(launcher_override).resolve()
-        if launcher_override
-        else (root / "runtime/codex/current").resolve()
-    )
+    if launcher_override:
+        launcher = Path(launcher_override).resolve()
+    elif sys.platform == "darwin":
+        launcher = macos_runtime.install(root, macos_runtime.target()) / "bin/codex"
+    else:
+        launcher = (root / "runtime/codex/current").resolve()
     if not launcher.is_file() or not os.access(launcher, os.X_OK):
         raise SystemExit(f"bundled Codex launcher is unavailable: {launcher}")
     profiles_root = (root / "profiles").resolve()
@@ -1709,6 +1718,8 @@ def process_is_codex_runtime(process: Path) -> bool:
 def direct_profile_runtime_pids(
     home: Path, *, proc_root: Path = Path("/proc"), exclude_pid: int | None = None
 ) -> list[int]:
+    if sys.platform == "darwin" and proc_root == Path("/proc"):
+        return macos_tools.direct_pids(home, exclude_pid)
     expected = b"CODEX_HOME=" + os.fsencode(home / ".codex")
     matches = []
     with os.scandir(proc_root) as processes:

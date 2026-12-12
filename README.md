@@ -2,13 +2,13 @@
 
 [![Bundle checks](https://github.com/imathwy/codex_bundle/actions/workflows/ci.yml/badge.svg)](https://github.com/imathwy/codex_bundle/actions/workflows/ci.yml)
 
-A portable Codex CLI distribution for Linux x86_64 with isolated account
+A portable Codex CLI distribution for macOS and Linux x86_64 with isolated account
 profiles, persistent login, shared local sessions and memory, and Lean MCP
-integration. It includes a locally patched Codex runtime, launchers, and tools
+integration. It includes native runtime support, launchers, and tools
 for importing, resuming, archiving, and restoring conversations.
 
 The bundle derives paths from its own location. You can move the directory
-between compatible Linux hosts while keeping account credentials separate and
+between compatible hosts while keeping account credentials separate and
 continuing to use the same local conversation store. Private profiles, memories,
 sessions, caches, and backups stay on your machine and are excluded from Git.
 
@@ -18,8 +18,8 @@ sessions, caches, and backups stay on your machine and are excluded from Git.
   plugins, and skills. Login and token refreshes are retained across launches.
 - **Shared local history:** profiles share conversations and explicit Codex
   memory. Use a portable handoff when switching authentication domains.
-- **Portable runtime:** the bundled executable is reconstructed from verified
-  archive parts on first use. Running the bundle does not require a Rust build.
+- **Native runtimes** for Apple Silicon, Intel Macs and Linux x86_64. First
+  use selects the host architecture. No Rust build is needed.
 - **Lean integration:** profiles include a Lean LSP MCP configuration, with
   runtime and project paths adapted at launch.
 - **Reversible maintenance:** import existing history, archive older sessions,
@@ -40,18 +40,44 @@ sessions, caches, and backups stay on your machine and are excluded from Git.
 
 ## Quick start
 
-Requires Linux x86_64, Bash, Python 3.10+, `flock`, `tar`, and GNU core utilities
-including `sha256sum` and `realpath`. Git is needed to clone and update the
-repository. Python 3.10 uses the included TOML parser; no additional Python
-packages are required for the launcher.
+### macOS
+
+Use Git, the system Bash and Python 3.9 or newer. Check `python3 --version`.
+If needed, install Python with `brew install python`. The launcher uses
+Python's file locks. It requires no separate flock, GNU utilities, Node or npm.
+
+For a new Mac checkout, skip the Linux binaries and archive with sparse checkout.
+
+```bash
+git clone --filter=blob:none --sparse https://github.com/imathwy/codex_bundle.git
+cd codex_bundle
+git sparse-checkout set bin lib LICENSES
+```
+
+An existing full checkout works too. Run `git pull --ff-only` from the bundle
+directory to update it. Then use the commands below starting with `doctor`.
+If the older launcher stopped at “flock is required for profile config
+protection”, retry `init` with the same account name. On macOS, it can finish
+the exact empty directory structure left by that error. Any existing files,
+symlinks or unexpected directories prevent reuse. Keep populated profiles
+and use `run` or `switch` for profiles already initialized.
+
+### Linux x86_64
+
+Use Bash, Python 3.10+, `flock`, `tar`, Git and GNU core utilities including
+`sha256sum` and `realpath`.
+
+```bash
+git clone --depth 1 https://github.com/imathwy/codex_bundle.git
+cd codex_bundle
+```
+
+### First login on either platform
 
 If your shell has proxy variables set, follow [Proxy settings](#proxy-settings)
 before running the commands below.
 
 ```bash
-git clone --depth 1 https://github.com/imathwy/codex_bundle.git
-cd codex_bundle
-
 ./bin/codex-profile doctor
 ./bin/codex-profile init account-a
 ./bin/codex-profile run account-a -- login
@@ -60,11 +86,10 @@ cd codex_bundle
 ./bin/codex
 ```
 
-The shallow clone downloads the current bundle without the older Git history.
 The launcher creates the private profile, shared state, and backup directories
 on first use.
-`doctor` reconstructs a missing runtime from the tracked archive parts and
-checks its integrity. Follow the login command's prompts to authenticate your
+`doctor` downloads and verifies the pinned packages on macOS. On Linux it
+reconstructs and verifies the bundled archive. Follow the login command's prompts to authenticate your
 account; later `run` and `resume` commands reuse that profile's saved login.
 
 New profiles default to `gpt-6.1-sol`. Edit `model` in
@@ -310,9 +335,9 @@ with all shared-state links. Full recursive profile-link validation remains
 mandatory for `init`, `import`, `backup`, and `doctor`; run `doctor` after a
 manual profile migration or whenever a full security audit is desired.
 
-The legacy-process guard scans `/proc` in one Python process. It still rejects
-Codex runtimes using the selected profile's persistent `CODEX_HOME`, without
-spawning a separate `readlink` process for every process on a busy host.
+The legacy-process guard checks for Codex runtimes using the selected profile's
+persistent `CODEX_HOME`. It uses `/proc` on Linux and the system process table
+on macOS. History import checks open files with `lsof` on macOS.
 
 ## Concurrent sessions
 
@@ -371,7 +396,9 @@ that Codex process.
 | Path | Purpose | Published in Git |
 | --- | --- | --- |
 | `bin/` | Launchers, maintenance tools, `uv`, and `uvx` | Yes |
-| `lib/` | Python compatibility support | Yes |
+| `lib/` | Python compatibility and native macOS installer | Yes |
+| `libexec/linux-x86_64/` | Linux uv and uvx binaries | Yes |
+| `runtime/codex/current-*-apple-darwin` | Mac runtime selected for this CPU | No |
 | `runtime/codex/current` | Relative link selecting the active runtime | Yes |
 | `runtime/codex/versions/*.parts/` | Split runtime archive and checksums | Current release only |
 | `runtime/codex/versions/<version>/` | Reconstructed runtime files | No |
@@ -438,6 +465,25 @@ The backup contains credentials and profile-local configuration. Shared memory
 is deliberately not dereferenced into profile backups.
 
 ## Runtime
+
+### Apple Silicon and Intel Macs
+
+On first use, `doctor`, `init`, `run`, `bin/uv` and `bin/uvx` install OpenAI's
+official Codex 0.177.3 and Astral uv 0.13.7 in `runtime/codex/versions/`.
+The installer selects native ARM64 on Apple Silicon, including under Rosetta.
+Allow HTTPS access to `registry.npmjs.org` and `files.pythonhosted.org` for this
+step. Downloads total about 148 MiB on Apple Silicon or 162 MiB on Intel.
+The installer verifies the pinned SHA-256 hashes before unpacking, probes
+the binaries and atomically selects the completed installation. Subsequent
+launches reuse it offline. Git ignores both Mac runtime directories and links.
+
+Macs use the same account isolation, login synchronization, shared session
+directories and history tools as Linux. The upstream macOS executable lacks
+the Linux build's custom retry, writer lease, cross-profile fork and SQLite
+patches described below. Use the system Git on macOS. Run `doctor` after
+moving the bundle or changing platforms.
+
+### Linux x86_64
 
 The active runtime is Codex CLI 0.177.3 for x86_64 Linux. Its CLI is built
 from official tag `rust-v0.177.3` (commit
@@ -532,14 +578,16 @@ Codex windows to use the updated launcher and runtime.
 
 ## Updating the runtime
 
-Use the bundled updater to check or install the latest stable Codex release:
+On macOS, update the checkout with `git pull --ff-only`. The commands below
+report and install the Mac release pinned by that checkout. The Linux updater
+checks and builds the latest stable release.
 
 ```bash
 ./bin/update-codex-runtime --check
 ./bin/update-codex-runtime
 ```
 
-The updater carries the current runtime source patch into the new official tag,
+On Linux the updater carries the current runtime source patch into the new official tag,
 builds the CLI and companion resources, verifies the package, and switches the
 active link only after the split archive is ready. It requires the Rust
 toolchain, `pkg-config`, and `libcap-dev`; bundled `uv` supplies Python 3.12 for
@@ -570,14 +618,19 @@ See `SECURITY.md` for the detailed model.
 
 ## Automated checks
 
-GitHub Actions runs the regression suite on Python 3.10 and 3.12 for pushes to
+Mac CI exercises both CPU architectures with the system Bash and utilities.
+It verifies interrupted initialization, account isolation, switching,
+native executables, integrity and relocation. Run it with
+`mkdir -p .work && python3 tests/smoke_macos.py` in a checkout with tests.
+
+On Linux, GitHub Actions runs the regression suite on Python 3.10 and 3.12 for pushes to
 `main` and pull requests. It exports only tracked files, reconstructs the split
 runtime, verifies SHA-256 manifests, boots the CLI, and checks a moved bundle
 with a legacy Lean MCP path. These checks use temporary profiles and no login
 credentials or model requests. Workflow tokens have read-only repository access,
 and actions are pinned to verified commits.
 
-Run the same checks locally (stage newly added distribution files first so the
+Run the Linux checks locally (stage newly added distribution files first so the
 smoke test includes them):
 
 ```bash
@@ -602,9 +655,12 @@ conversations, memories, databases, and backup archives out of Git.
 Local `UPGRADE_*.md` execution reports, logs, tool caches, temporary downloads,
 and superseded runtime archives are ignored. Only the current runtime archive
 is published, with its part files and checksums.
-When publishing a new runtime, update the version allowlist in `.gitignore`
+When publishing a new Linux runtime, update the version allowlist in `.gitignore`
 and untrack superseded archives with `git rm -r --cached -- <old-parts-directory>`.
-This leaves the old files on disk for local recovery.
+This leaves the old files on disk for local recovery. For Mac updates,
+refresh the package versions, URLs and both CPU hashes in
+`lib/macos_runtime.py`. Verify the downloads against the published npm
+integrity values and PyPI hashes and run both native jobs before release.
 
 ## Workspace storage instructions
 

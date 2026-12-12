@@ -46,3 +46,6 @@ venv/
 
 # Workspace-local temporary, build and tool-cache data.
 .work/
+
+# Native Mac runtime selectors (the Linux selector remains tracked).
+/runtime/codex/current-*-apple-darwin

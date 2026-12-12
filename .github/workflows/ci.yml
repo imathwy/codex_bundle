@@ -53,3 +53,33 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Verify clean checkout, runtime checksums and relocation
         run: python tests/smoke_bundle.py
+
+  macos:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            bin
+            lib
+            tests
+            LICENSES
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Test native tools, first launch and profile switching
+        run: |
+          mkdir -p .work/tmp .work/cache
+          export TMPDIR="$GITHUB_WORKSPACE/.work/tmp" TMP="$GITHUB_WORKSPACE/.work/tmp" TEMP="$GITHUB_WORKSPACE/.work/tmp"
+          export XDG_CACHE_HOME="$GITHUB_WORKSPACE/.work/cache"
+          /bin/bash -n bin/codex-profile
+          python -m unittest discover -s tests -p test_macos.py -v
+          python tests/smoke_macos.py

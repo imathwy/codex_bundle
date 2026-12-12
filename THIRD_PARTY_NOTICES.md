@@ -1,6 +1,12 @@
 # Third-party notices
 
-The active runtime contains Codex CLI 0.177.3 and its code-mode host built from
+On macOS, the installer retrieves OpenAI's official Codex 0.177.3 platform
+package from [npm](https://www.npmjs.com/package/@openai/codex) and the uv
+0.13.7 wheel from [PyPI](https://pypi.org/project/uv/0.13.7/). Codex uses
+Apache-2.0 and uv uses MIT OR Apache-2.0. The Mac runtime retains bundled
+notices for the voice components under `codex-resources/voice/`.
+
+The Linux runtime contains Codex CLI 0.177.3 and its code-mode host built from
 OpenAI's `rust-v0.177.3` source with the included `LOCAL_PATCHES.patch`.
 Codex is licensed under Apache-2.0 (see `LICENSES/Apache-2.0.txt`).
 The same source tree supplies the standalone exec server and bubblewrap.
@@ -13,7 +19,7 @@ license and the corresponding unmodified source archive under
 `codex-resources/git/COPYING` and `codex-resources/git/SOURCE.tar.xz`.
 Build configuration and provenance are recorded in the runtime's `BUILD_INFO.md`.
 
-Python 3.10 uses the bundled, unmodified Tomli 2.0.1 sources in
+Python 3.9 and 3.10 use the bundled, unmodified Tomli 2.0.1 sources in
 `lib/_vendor/tomli` to parse TOML without installing dependencies. Python 3.11+
 uses its standard library `tomllib`. Tomli is MIT-licensed; see
 `LICENSES/tomli-LICENSE-MIT.txt` and https://github.com/hukkin/tomli/tree/2.0.1.

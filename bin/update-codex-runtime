@@ -198,7 +198,8 @@ def write_split_archive(runtime: Path, runtime_name: str) -> None:
 def write_bundle_manifest(runtime: Path) -> None:
     names = ["bin/codex", "bin/codex-profile", "bin/codex-history", "bin/codex-auth", "bin/codex-config",
              "bin/env", "bin/env.fish",
-             "bin/uv", "bin/uvx", "bin/update-codex-runtime", "AGENTS.md",
+             "bin/uv", "bin/uvx", "libexec/linux-x86_64/uv", "libexec/linux-x86_64/uvx",
+             "lib/macos_runtime.py", "lib/macos_tools.py", "bin/update-codex-runtime", "AGENTS.md",
              "LICENSES/tomli-LICENSE-MIT.txt"]
     names.extend(str(path.relative_to(BUNDLE)) for path in
                  sorted((BUNDLE / "lib/_vendor/tomli").glob("*.py")))
@@ -312,6 +313,19 @@ def main() -> int:
     args = parser.parse_args()
     if bool(args.prepared_source) != bool(args.prepared_package):
         parser.error("--prepared-source and --prepared-package must be given together")
+    if sys.platform == "darwin":
+        sys.path.insert(0, str(BUNDLE / "lib"))
+        import macos_runtime as mac
+        arch = mac.target()
+        if args.prepared_source or args.rollback or args.version not in (None, mac.VERSION):
+            parser.error(f"macOS uses the pinned {mac.VERSION} release. Update the bundle to change versions.")
+        if args.check:
+            link, dest = mac.paths(BUNDLE, arch)
+            installed = link.is_file() and link.resolve() == dest / "bin/codex"
+            print(f"macOS {arch}, pinned: {mac.VERSION}, installed: {installed}")
+        else:
+            print(f"installed: {mac.install(BUNDLE, arch)}")
+        return 0
     old_runtime, old_meta = active_runtime()
     if args.rollback:
         if args.version or args.check or args.prepared_source:

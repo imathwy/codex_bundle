@@ -24,6 +24,20 @@ SHARED_CODEX_ROOT="${CODEX_SHARED_ROOT:-$BUNDLE_ROOT/shared/codex}"
 DEFAULT_TZ="JST-9"
 DEFAULT_MODEL="gpt-6.1-sol"
 
+IS_MACOS=0
+if [ "$(uname -s)" = Darwin ]; then
+  IS_MACOS=1
+  MAC_LIB="$BIN_DIR/../lib"
+  if ! python3 -I -S -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+    echo "codex-profile: macOS requires Python 3.9 or newer (brew install python)" >&2
+    exit 1
+  fi
+  RUNTIME_CURRENT="$(python3 -I "$MAC_LIB/macos_runtime.py" link "$BUNDLE_ROOT")"
+  mac_tool() { python3 -I -S "$MAC_LIB/macos_tools.py" "$@"; }
+  flock() { mac_tool flock "$@"; }
+  sha256sum() { /usr/bin/shasum -a 256 "$@"; }
+fi
+
 usage() {
   cat <<'USAGE'
 Usage:
@@ -105,7 +119,9 @@ note() {
 
 resolve_path() {
   local path="$1"
-  if command -v realpath >/dev/null 2>&1; then
+  if [ "$IS_MACOS" = 1 ]; then
+    mac_tool realpath "$path"
+  elif command -v realpath >/dev/null 2>&1; then
     realpath -m "$path"
   else
     readlink -f "$path"
@@ -132,11 +148,21 @@ path_under_resolved() {
 
 relative_to_dir() {
   local from_dir="$1" target="$2"
-  if realpath --relative-to="$from_dir" "$target" >/dev/null 2>&1; then
+  if [ "$IS_MACOS" = 1 ]; then
+    mac_tool relative "$from_dir" "$target"
+  elif realpath --relative-to="$from_dir" "$target" >/dev/null 2>&1; then
     realpath --relative-to="$from_dir" "$target"
   else
     printf '%s\n' "$target"
   fi
+}
+
+move_exact() {
+  if [ "$IS_MACOS" = 1 ]; then mac_tool rename "$1" "$2"; else mv -T -- "$1" "$2"; fi
+}
+
+file_stat() {
+  if [ "$IS_MACOS" = 1 ]; then mac_tool stat "$1" "$2"; else stat -c "$1" -- "$2"; fi
 }
 
 ensure_root() {
@@ -166,6 +192,10 @@ runtime_version_dir() {
 
 ensure_runtime_available() {
   local version_dir parts_dir part_manifest archive_sha tmp_archive tmp_dir expected actual
+  if [ "$IS_MACOS" = 1 ]; then
+    python3 -I "$MAC_LIB/macos_runtime.py" install "$BUNDLE_ROOT" || return 1
+    return 0
+  fi
   [ -x "$RUNTIME_CURRENT" ] && return 0
 
   version_dir="$(runtime_version_dir)"
@@ -271,21 +301,23 @@ secure_profile_perms() {
   find "$home" -xdev -type f -exec chmod go-rwx {} + 2>/dev/null || true
 }
 
+# Bash 3.2 needs fixed descriptors. Trusted state (6) can nest an individual
+# file lock (8). Descriptor 7 belongs to the cache and 9 to session ownership.
 ensure_lean_mcp_config() {
-  local home="$1" config config_lock_fd
+  local home="$1" config
   config="$home/.codex/config.toml"
   command -v flock >/dev/null 2>&1 || die "flock is required for profile config protection"
-  exec {config_lock_fd}>"$home/.codex/config.lock"
+  exec 8>"$home/.codex/config.lock"
   chmod 600 "$home/.codex/config.lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$config_lock_fd"; then
-    exec {config_lock_fd}>&-
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" 8; then
+    exec 8>&-
     die "timed out waiting for profile config lock: $config"
   fi
   "$BIN_DIR/codex-config" ensure-lean --config "$config" --model "$DEFAULT_MODEL" ||
     die "could not initialize Lean MCP configuration"
   chmod 600 "$config" 2>/dev/null || true
-  flock -u "$config_lock_fd"
-  exec {config_lock_fd}>&-
+  flock -u 8
+  exec 8>&-
 }
 
 profile_config() {
@@ -364,7 +396,7 @@ link_shared_dir() {
   fi
   if [ -e "$profile_path" ]; then
     [ -d "$profile_path" ] || die "cannot share non-directory path: $profile_path"
-    if find "$profile_path" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
+    if find "$profile_path" -mindepth 1 -maxdepth 1 -print 2>/dev/null | grep . >/dev/null; then
       if command -v rsync >/dev/null 2>&1; then
         rsync -a "$profile_path"/ "$target"/
       else
@@ -477,28 +509,17 @@ link_shared_database() {
 
 ensure_shared_databases() {
   local codex_home="$1" mode="${2:-full}" path name
-  local -A seen=()
+  # Bash 3.2 has no associative arrays. Valid database names contain no colons.
+  local seen=":"
   for path in "$codex_home"/state_*.sqlite "$codex_home"/memories_*.sqlite \
-    "$codex_home"/goals_*.sqlite; do
-    [ -e "$path" ] || continue
-    name="${path##*/}"
-    [ -z "${seen[$name]+x}" ] || continue
-    seen[$name]=1
-    link_shared_database "$codex_home" "$name" "$mode"
-  done
-
-  for name in state_5.sqlite memories_1.sqlite goals_1.sqlite; do
-    [ -z "${seen[$name]+x}" ] || continue
-    seen[$name]=1
-    link_shared_database "$codex_home" "$name" "$mode"
-  done
-
-  for path in "$SHARED_CODEX_ROOT"/state_*.sqlite "$SHARED_CODEX_ROOT"/memories_*.sqlite \
+    "$codex_home"/goals_*.sqlite state_5.sqlite memories_1.sqlite goals_1.sqlite \
+    "$SHARED_CODEX_ROOT"/state_*.sqlite "$SHARED_CODEX_ROOT"/memories_*.sqlite \
     "$SHARED_CODEX_ROOT"/goals_*.sqlite; do
-    [ -e "$path" ] || continue
+    case "$path" in */*) [ -e "$path" ] || continue ;; esac
     name="${path##*/}"
-    [ -z "${seen[$name]+x}" ] || continue
-    seen[$name]=1
+    is_shared_database_name "$name" || die "refusing unknown shared database name: $name"
+    case "$seen" in *":$name:"*) continue ;; esac
+    seen="$seen$name:"
     link_shared_database "$codex_home" "$name" "$mode"
   done
 }
@@ -643,6 +664,10 @@ uv_cache_python_link_allowed() {
   target_dir="$(dirname "$target")"
   case "$target_dir" in
     /usr/bin|/usr/local/bin) ;;
+    /opt/homebrew/Cellar/python*/[0-9]*/Frameworks/Python.framework/Versions/*/bin|\
+    /usr/local/Cellar/python*/[0-9]*/Frameworks/Python.framework/Versions/*/bin|\
+    /Library/Developer/CommandLineTools/usr/bin|/Library/Frameworks/Python.framework/Versions/*/bin)
+      [ "$IS_MACOS" = 1 ] || return 1 ;;
     *) return 1 ;;
   esac
   [[ "$(basename "$target")" =~ ^python([0-9]+(\.[0-9]+)*)?$ ]] && \
@@ -744,7 +769,7 @@ direct_profile_runtime_guard() {
 
 resolve_launcher() {
   local candidate
-  ensure_runtime_available
+  ensure_runtime_available || return 1
   if [ -n "${CODEX_REAL_BIN:-}" ]; then
     [ -x "$CODEX_REAL_BIN" ] || die "CODEX_REAL_BIN is not executable: $CODEX_REAL_BIN"
     candidate="$(resolve_path "$CODEX_REAL_BIN")"
@@ -765,7 +790,14 @@ init_profile() {
   require_name "$name"
   ensure_root
   home="$(profile_entry "$name")"
-  [ ! -e "$home" ] || die "profile already exists: $name"
+  if [ -e "$home" ] || [ -L "$home" ]; then
+    if [ "$IS_MACOS" = 1 ] && mac_tool empty-scaffold "$home"; then
+      note "resuming interrupted profile initialization: $name"
+    else
+      die "profile already exists: $name"
+    fi
+  fi
+  if [ "$IS_MACOS" = 1 ]; then ensure_runtime_available; fi
   ensure_profile_scaffold "$home"
   ensure_shared_memory "$home"
   ensure_profile_launcher "$home"
@@ -847,7 +879,7 @@ profile_concurrency_guard() {
 
 local_runtime_launcher() {
   local launcher="$1" version_dir version_name cache_root cache_dir tmp lock_timeout
-  if [ "${CODEX_USE_LOCAL_RUNTIME_CACHE:-1}" = 0 ]; then
+  if [ "$IS_MACOS" = 1 ] || [ "${CODEX_USE_LOCAL_RUNTIME_CACHE:-1}" = 0 ]; then
     printf '%s\n' "$launcher"
     return 0
   fi
@@ -910,7 +942,7 @@ runtime_codex_home_root() {
   mkdir -p "$root"
   [ -d "$root" ] && [ ! -L "$root" ] ||
     die "runtime-home root must be a real directory: $root"
-  owner="$(stat -c %u -- "$root" 2>/dev/null || printf invalid)"
+  owner="$(file_stat %u "$root" 2>/dev/null || printf invalid)"
   [ "$owner" = "$uid" ] ||
     die "runtime-home root is owned by uid $owner, expected $uid: $root"
   chmod 700 "$root" 2>/dev/null ||
@@ -953,7 +985,7 @@ cleanup_runtime_codex_home_on_exit() {
 
 prepare_runtime_codex_home() {
   local home="$1" source runtime_home entry name trusted_state trusted_value marker
-  local state_lock_fd runtime_root
+  local runtime_root
   source="$home/.codex"
   trusted_state="$home/.codex-profile-state"
   [ -d "$source" ] && [ ! -L "$source" ] ||
@@ -984,9 +1016,9 @@ prepare_runtime_codex_home() {
     cp "$source/AGENTS.override.md" "$runtime_home/AGENTS.override.md"
   fi
 
-  exec {state_lock_fd}>"$home/.codex-profile-state.lock"
-  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
-    exec {state_lock_fd}>&-
+  exec 6>"$home/.codex-profile-state.lock"
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" 6; then
+    exec 6>&-
     cleanup_runtime_codex_home "$runtime_home" || true
     die "timed out reading trusted profile state"
   fi
@@ -996,21 +1028,21 @@ prepare_runtime_codex_home() {
     marker="$trusted_state/$name.missing"
     if [ -f "$trusted_value" ] && [ ! -L "$trusted_value" ]; then
       if ! cp -p -- "$trusted_value" "$runtime_home/$name"; then
-        flock -u "$state_lock_fd" 2>/dev/null || true
-        exec {state_lock_fd}>&-
+        flock -u 6 2>/dev/null || true
+        exec 6>&-
         cleanup_runtime_codex_home "$runtime_home" || true
         die "could not copy trusted $name into isolated runtime home"
       fi
       chmod 600 "$runtime_home/$name" 2>/dev/null || true
     elif [ ! -f "$marker" ] || [ -L "$marker" ]; then
-      flock -u "$state_lock_fd" 2>/dev/null || true
-      exec {state_lock_fd}>&-
+      flock -u 6 2>/dev/null || true
+      exec 6>&-
       cleanup_runtime_codex_home "$runtime_home" || true
       die "trusted $name state changed while preparing runtime home"
     fi
   done
-  flock -u "$state_lock_fd" 2>/dev/null || true
-  exec {state_lock_fd}>&-
+  flock -u 6 2>/dev/null || true
+  exec 6>&-
   printf '%s\n' "$runtime_home"
 }
 
@@ -1163,17 +1195,17 @@ adopt_persistent_config_unlocked() {
 }
 
 ensure_trusted_profile_state() {
-  local home="$1" state lock staging source name state_lock_fd
+  local home="$1" state lock staging source name
   state="$home/.codex-profile-state"
   lock="$home/.codex-profile-state.lock"
   [ -d "$home/.codex" ] && [ ! -L "$home/.codex" ] ||
     die "profile Codex home must be a real directory: $home/.codex"
   command -v flock >/dev/null 2>&1 ||
     die "flock is required for trusted profile state"
-  exec {state_lock_fd}>"$lock"
+  exec 6>"$lock"
   chmod 600 "$lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
-    exec {state_lock_fd}>&-
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" 6; then
+    exec 6>&-
     die "timed out waiting for trusted profile state lock: $lock"
   fi
   if [ -L "$state" ] || { [ -e "$state" ] && [ ! -d "$state" ]; }; then
@@ -1198,7 +1230,7 @@ ensure_trusted_profile_state() {
     done
     printf '1\n' > "$staging/version"
     chmod 600 "$staging/version" 2>/dev/null || true
-    if ! mv -T -- "$staging" "$state"; then
+    if ! move_exact "$staging" "$state"; then
       rm -rf -- "$staging"
       die "could not install trusted profile state: $state"
     fi
@@ -1206,20 +1238,20 @@ ensure_trusted_profile_state() {
   fi
   trusted_profile_state_validate_unlocked "$home"
   if ! adopt_persistent_config_unlocked "$home"; then
-    flock -u "$state_lock_fd" 2>/dev/null || true
-    exec {state_lock_fd}>&-
+    flock -u 6 2>/dev/null || true
+    exec 6>&-
     die "could not persist user-edited profile config: $home/.codex/config.toml"
   fi
   if ! sync_profile_from_trusted_unlocked "$home"; then
     note "the trusted profile state is valid, but its persistent mirror is currently contested"
   fi
-  flock -u "$state_lock_fd" 2>/dev/null || true
-  exec {state_lock_fd}>&-
+  flock -u 6 2>/dev/null || true
+  exec 6>&-
 }
 
 persist_trusted_profile_file() {
   local home="$1" name="$2" source="$3" mode="$4"
-  local state value marker lock state_lock_fd result=0
+  local state value marker lock result=0
   case "$name" in
     auth.json|config.toml) ;;
     *) return 1 ;;
@@ -1229,10 +1261,10 @@ persist_trusted_profile_file() {
   value="$state/$name"
   marker="$state/$name.missing"
   lock="$home/.codex-profile-state.lock"
-  exec {state_lock_fd}>"$lock" || return 1
+  exec 6>"$lock" || return 1
   chmod 600 "$lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
-    exec {state_lock_fd}>&-
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" 6; then
+    exec 6>&-
     return 1
   fi
   trusted_profile_state_validate_unlocked "$home"
@@ -1242,13 +1274,13 @@ persist_trusted_profile_file() {
   elif ! sync_profile_file_from_trusted_unlocked "$home" "$name"; then
     note "updated trusted $name, but could not mirror it into the persistent profile"
   fi
-  flock -u "$state_lock_fd" 2>/dev/null || true
-  exec {state_lock_fd}>&-
+  flock -u 6 2>/dev/null || true
+  exec 6>&-
   return "$result"
 }
 
 remove_trusted_profile_file() {
-  local home="$1" name="$2" state value marker lock temporary state_lock_fd result=0
+  local home="$1" name="$2" state value marker lock temporary result=0
   case "$name" in
     auth.json|config.toml) ;;
     *) return 1 ;;
@@ -1257,10 +1289,10 @@ remove_trusted_profile_file() {
   value="$state/$name"
   marker="$state/$name.missing"
   lock="$home/.codex-profile-state.lock"
-  exec {state_lock_fd}>"$lock" || return 1
+  exec 6>"$lock" || return 1
   chmod 600 "$lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$state_lock_fd"; then
-    exec {state_lock_fd}>&-
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" 6; then
+    exec 6>&-
     return 1
   fi
   trusted_profile_state_validate_unlocked "$home"
@@ -1274,37 +1306,37 @@ remove_trusted_profile_file() {
       note "recorded trusted $name removal, but could not mirror it into the persistent profile"
     fi
   fi
-  flock -u "$state_lock_fd" 2>/dev/null || true
-  exec {state_lock_fd}>&-
+  flock -u 6 2>/dev/null || true
+  exec 6>&-
   return "$result"
 }
 
 persist_runtime_file() {
-  local source="$1" target="$2" lock="$3" mode="$4" lock_fd result=0
+  local source="$1" target="$2" lock="$3" mode="$4" result=0
   [ -f "$source" ] && [ ! -L "$source" ] || return 1
-  exec {lock_fd}>"$lock" || return 1
+  exec 8>"$lock" || return 1
   chmod 600 "$lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$lock_fd"; then
-    exec {lock_fd}>&-
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" 8; then
+    exec 8>&-
     return 1
   fi
   restore_guarded_file "$source" "$target" "$mode" || result=1
-  flock -u "$lock_fd" 2>/dev/null || true
-  exec {lock_fd}>&-
+  flock -u 8 2>/dev/null || true
+  exec 8>&-
   return "$result"
 }
 
 remove_runtime_profile_file() {
-  local target="$1" lock="$2" lock_fd result=0
-  exec {lock_fd}>"$lock" || return 1
+  local target="$1" lock="$2" result=0
+  exec 8>"$lock" || return 1
   chmod 600 "$lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" "$lock_fd"; then
-    exec {lock_fd}>&-
+  if ! flock -w "${CODEX_PROFILE_STATE_LOCK_TIMEOUT_SECONDS:-30}" 8; then
+    exec 8>&-
     return 1
   fi
   rm -f -- "$target" || result=1
-  flock -u "$lock_fd" 2>/dev/null || true
-  exec {lock_fd}>&-
+  flock -u 8 2>/dev/null || true
+  exec 8>&-
   return "$result"
 }
 
@@ -1320,7 +1352,7 @@ merge_new_runtime_state_entry() {
     rm -rf -- "$holder"
     return 0
   fi
-  if ! mv -T -- "$holder/value" "$target"; then
+  if ! move_exact "$holder/value" "$target"; then
     rm -rf -- "$holder"
     return 1
   fi
@@ -1328,12 +1360,12 @@ merge_new_runtime_state_entry() {
 }
 
 merge_runtime_codex_state() {
-  local home="$1" runtime_home="$2" source entry name target mode lock_fd result=0
+  local home="$1" runtime_home="$2" source entry name target mode result=0
   source="$home/.codex"
-  exec {lock_fd}>"$source/runtime-home.lock" || return 1
+  exec 8>"$source/runtime-home.lock" || return 1
   chmod 600 "$source/runtime-home.lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_RUNTIME_HOME_LOCK_TIMEOUT_SECONDS:-30}" "$lock_fd"; then
-    exec {lock_fd}>&-
+  if ! flock -w "${CODEX_RUNTIME_HOME_LOCK_TIMEOUT_SECONDS:-30}" 8; then
+    exec 8>&-
     # Every session of this profile merges here when it exits. What is left
     # behind is the runtime's own regenerable state, so report the contention
     # instead of failing a launch that already finished its work.
@@ -1356,7 +1388,7 @@ merge_runtime_codex_state() {
       fi
     elif [ -f "$entry" ] && [ ! -L "$entry" ] &&
       [ -f "$target" ] && [ ! -L "$target" ]; then
-      mode="$(stat -c '%a' -- "$entry" 2>/dev/null || printf 600)"
+      mode="$(file_stat '%a' "$entry" 2>/dev/null || printf 600)"
       if ! restore_guarded_file "$entry" "$target" "$mode"; then
         note "could not persist replaced runtime state file: $name"
         result=1
@@ -1365,8 +1397,8 @@ merge_runtime_codex_state() {
       note "discarded incompatible runtime replacement of profile state: $name"
     fi
   done < <(find "$runtime_home" -mindepth 1 -maxdepth 1 -print0)
-  flock -u "$lock_fd" 2>/dev/null || true
-  exec {lock_fd}>&-
+  flock -u 8 2>/dev/null || true
+  exec 8>&-
   return "$result"
 }
 
@@ -1412,12 +1444,12 @@ finalize_runtime_codex_home() {
 
 guard_auth_once() {
   local home="$1" backup="$2" expected="$3" tool="$4"
-  local auth current next lock_fd baseline="$backup" result=0
+  local auth current next baseline="$backup" result=0
   auth="$home/.codex/auth.json"
-  exec {lock_fd}>"$home/.codex/auth.lock" || return 20
+  exec 8>"$home/.codex/auth.lock" || return 20
   chmod 600 "$home/.codex/auth.lock" 2>/dev/null || true
-  if ! flock -w "${CODEX_PROFILE_GUARD_LOCK_TIMEOUT_SECONDS:-20}" "$lock_fd"; then
-    exec {lock_fd}>&-
+  if ! flock -w "${CODEX_PROFILE_GUARD_LOCK_TIMEOUT_SECONDS:-20}" 8; then
+    exec 8>&-
     return 20
   fi
   if [ -f "$home/.codex-profile-state/auth.json" ] &&
@@ -1431,8 +1463,8 @@ guard_auth_once() {
     # The guarded copy holds the expected identity, so identical bytes need no
     # identity check. Skipping it keeps this lock, which every session of the
     # profile takes, held for a comparison instead of a process launch.
-    flock -u "$lock_fd" 2>/dev/null || true
-    exec {lock_fd}>&-
+    flock -u 8 2>/dev/null || true
+    exec 8>&-
     return 0
   fi
   if [ -d "$home/.codex-profile-state" ] && [ ! -L "$home/.codex-profile-state" ]; then
@@ -1444,12 +1476,12 @@ guard_auth_once() {
         mv -f -- "$backup.next" "$backup"; then
         expected="$("$tool" auth-identity --auth-file "$backup" 2>/dev/null || printf invalid)"
       else
-        exec {lock_fd}>&-
+        exec 8>&-
         return 20
       fi
     elif [ -f "$home/.codex-profile-state/auth.json.missing" ]; then
       rm -f -- "$auth"
-      exec {lock_fd}>&-
+      exec 8>&-
       return 0
     fi
   fi
@@ -1473,8 +1505,8 @@ guard_auth_once() {
   else
     result=20
   fi
-  flock -u "$lock_fd" 2>/dev/null || true
-  exec {lock_fd}>&-
+  flock -u 8 2>/dev/null || true
+  exec 8>&-
   return "$result"
 }
 
@@ -1521,7 +1553,7 @@ guard_profile_until_verified() {
 guarded_file_signature() {
   local target="$1"
   if [ -e "$target" ] || [ -L "$target" ]; then
-    stat -c '%d:%i:%s:%y:%z:%F' -- "$target" 2>/dev/null || printf 'unreadable\n'
+    file_stat '%d:%i:%s:%y:%z:%F' "$target" 2>/dev/null || printf 'unreadable\n'
   else
     printf 'missing\n'
   fi
@@ -1534,7 +1566,11 @@ guard_host_marker() {
   local name boot
   name="$(hostname 2>/dev/null)" || name=""
   [ -n "$name" ] || name="$(cat /proc/sys/kernel/hostname 2>/dev/null || printf unknown)"
-  boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+  if [ "$IS_MACOS" = 1 ]; then
+    boot="$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)"
+  else
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+  fi
   printf '%s:%s\n' "$name" "$boot"
 }
 
@@ -1555,7 +1591,7 @@ sweep_stale_guard_dirs() {
   # age alone, which live watchers defeat by refreshing their directory mtime.
   # The sweep is throttled per root, bounded, and takes its lock non-blocking:
   # concurrent launches skip it instead of queueing.
-  local root="$1" stamp ref lock_fd now mark dir owner budget stale host me
+  local root="$1" stamp ref now mark dir owner budget stale host me
   me="$(guard_host_marker)"
   stamp="$root/.guard-sweep.stamp"
   ref="$root/.guard-sweep.cutoff"
@@ -1564,14 +1600,18 @@ sweep_stale_guard_dirs() {
   mark="$(cat "$stamp" 2>/dev/null || true)"
   [[ "$mark" =~ ^[0-9]+$ ]] || mark=0
   [ "$((now - mark))" -ge "${CODEX_PROFILE_GUARD_SWEEP_INTERVAL_SECONDS:-300}" ] || return 0
-  exec {lock_fd}>"$root/.guard-sweep.lock" || return 0
-  if ! flock -n "$lock_fd"; then
-    exec {lock_fd}>&-
+  exec 8>"$root/.guard-sweep.lock" || return 0
+  if ! flock -n 8; then
+    exec 8>&-
     return 0
   fi
   printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
   # Reference file for the age test, so the loop spawns no process per directory.
-  touch -d "${CODEX_PROFILE_GUARD_STALE_AGE:-4 days} ago" "$ref" 2>/dev/null || : > "$ref"
+  if [ "$IS_MACOS" = 1 ]; then
+    mac_tool cutoff "${CODEX_PROFILE_GUARD_STALE_AGE:-4 days}" "$ref" || ref=""
+  else
+    touch -d "${CODEX_PROFILE_GUARD_STALE_AGE:-4 days} ago" "$ref" 2>/dev/null || ref=""
+  fi
   for dir in "$root"/codex-profile-guard.*; do
     [ "$budget" -gt 0 ] || break
     [ -d "$dir" ] || continue
@@ -1583,7 +1623,11 @@ sweep_stale_guard_dirs() {
       # Only this host's /proc can prove this owner dead; a foreign session's
       # pid is meaningless here and once deleted a live session's directory
       # fails every snapshot update until its watcher recreates it.
-      [ -d "/proc/$owner" ] || stale=1
+      if [ "$IS_MACOS" = 1 ]; then
+        kill -0 "$owner" 2>/dev/null || stale=1
+      else
+        [ -d "/proc/$owner" ] || stale=1
+      fi
     fi
     # Pid reuse, foreign hosts, and directories from before the markers
     # existed: fall back to an age the heartbeat keeps live sessions under.
@@ -1594,8 +1638,8 @@ sweep_stale_guard_dirs() {
     rm -f -- "$dir/auth.json" "$dir/auth.json.next" "$dir/config.toml" "$dir/owner.pid" "$dir/owner.host" 2>/dev/null || true
     rmdir -- "$dir" 2>/dev/null || true
   done
-  flock -u "$lock_fd" 2>/dev/null || true
-  exec {lock_fd}>&-
+  flock -u 8 2>/dev/null || true
+  exec 8>&-
   return 0
 }
 
@@ -1774,7 +1818,7 @@ run_codex() {
   if [ "${1:-}" = "resume" ] && [[ "${2:-}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
     log_key="session-${2}"
   else
-    log_key="process-${HOSTNAME:-host}-$$-$(date +%s%N)"
+    log_key="process-${HOSTNAME:-host}-$$-$(date +%s)-${RANDOM}"
   fi
   export CODEX_LOG_DB_PATH="$log_dir/logs_2-$log_key.sqlite"
   export CODEX_DISABLE_STARTUP_PLUGIN_SYNC=1
@@ -1867,7 +1911,7 @@ ensure_recent_history_visible() {
     die "CODEX_HISTORY_LOCK_TIMEOUT_SECONDS must be a non-negative number"
   if [ -f "$marker" ] && [ "$interval" -gt 0 ]; then
     now="$(date +%s)"
-    modified="$(stat -c %Y "$marker" 2>/dev/null || echo 0)"
+    modified="$(file_stat %Y "$marker" 2>/dev/null || echo 0)"
     if [[ "$modified" =~ ^[0-9]+$ ]] && [ "$modified" -le "$now" ] && [ $((now - modified)) -lt "$interval" ]; then
       return 0
     fi
@@ -1993,7 +2037,7 @@ doctor() {
   local ok=1 launcher tz proxy_count override_count active runtime_link active_link version_dir runtime_zsh
   local version_output version_status diagnostic_path
   ensure_root
-  launcher="$(resolve_launcher 2>/dev/null || true)"
+  launcher="$(resolve_launcher || true)"
   tz="${CODEX_TZ:-$DEFAULT_TZ}"
   echo "Bundle root:    $BUNDLE_ROOT"
   echo "Bin dir:        $BIN_DIR"
@@ -2124,8 +2168,8 @@ doctor() {
   fi
 
   echo "Codex TZ:       $tz ($(TZ="$tz" date '+%Z %z' 2>/dev/null || echo unknown))"
-  echo "Root perms:     $(stat -c '%a' "$BUNDLE_ROOT" 2>/dev/null || echo unknown)"
-  echo "Profile perms:  $(stat -c '%a' "$PROFILES_ROOT" 2>/dev/null || echo unknown)"
+  echo "Root perms:     $(file_stat '%a' "$BUNDLE_ROOT" 2>/dev/null || echo unknown)"
+  echo "Profile perms:  $(file_stat '%a' "$PROFILES_ROOT" 2>/dev/null || echo unknown)"
   [ "$ok" -eq 1 ] || exit 1
 }
 
