@@ -2,7 +2,9 @@
 """Local-only Codex Bundle profile and personnel registry."""
 import argparse
 import hmac
+import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +13,8 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +27,48 @@ FILES = {"/": ("index.html", "text/html"),
          "/icons.svg": ("icons.svg", "image/svg+xml")}
 
 
+class Auth:
+    def __init__(self, db, key):
+        self.db = db
+        self.key = key.encode()
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS failures (
+                client BLOB PRIMARY KEY, recent TEXT, streak INTEGER, blocked_until REAL
+            )""")
+
+    def check(self, address, supplied):
+        """Return (authenticated, retry seconds). Serialize checks across request threads."""
+        ip = ipaddress.ip_address(address)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        client = hmac.digest(self.key, ip.packed, "sha256")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = conn.execute("SELECT recent, streak, blocked_until FROM failures WHERE client=?",
+                               (client,)).fetchone()
+            recent, streak, until = row or ("[]", 0, 0)
+            if until > now:
+                return False, math.ceil(until - now)
+            recent = [t for t in json.loads(recent) if t > now - 60]
+            if len(recent) >= 5:
+                return False, math.ceil(recent[0] + 60 - now)
+            valid = hmac.compare_digest(supplied.encode(), self.key)
+            if valid:
+                streak = 0
+            else:
+                recent.append(now)
+                streak += 1
+            if streak >= 10:
+                recent, streak, until = [], 0, now + 1800
+            if until > now or recent:
+                conn.execute("INSERT OR REPLACE INTO failures VALUES (?, ?, ?, ?)",
+                             (client, json.dumps(recent), streak, until))
+            elif row:
+                conn.execute("DELETE FROM failures WHERE client=?", (client,))
+            return valid, max(0, math.ceil(until - now))
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -31,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
-    def reply(self, data, status=200, mime=None, filename=None):
+    def reply(self, data, status=200, mime=None, filename=None, retry=None):
         if not mime:
             data = json.dumps(data, ensure_ascii=False).encode()
             mime = "application/json"
@@ -41,6 +87,8 @@ class Handler(BaseHTTPRequestHandler):
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "no-store")
+        if retry:
+            self.send_header("Retry-After", str(retry))
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'")
@@ -62,11 +110,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/api/overview", "/api/history", "/api/export", "/api/bind", "/api/edit", "/api/unbind"):
             return self.reply({}, 404)
         if (self.headers.get("Host") != server.host
-                or self.headers.get("Origin") != "http://" + server.host
-                or not hmac.compare_digest(self.headers.get("X-Lab-Admin", "").encode(),
-                                           server.key.encode())):
+                or self.headers.get("Origin") != "http://" + server.host):
             return self.reply({"error": "请输入本机管理密钥"}, 403)
         try:
+            address = self.client_address[0]
+            if server.proxy:
+                address = self.headers.get("X-Lab-IP", "")
+            valid, retry = server.auth.check(address, self.headers.get("X-Lab-Admin", ""))
+            if retry:
+                return self.reply({"error": f"认证失败次数过多，请在 {retry} 秒后重试"},
+                                  429, retry=retry)
+            if not valid:
+                return self.reply({"error": "请输入本机管理密钥"}, 403)
             size = int(self.headers.get("Content-Length", "-1"))
             if self.headers.get_content_type() != "application/json" or not 0 < size <= 4096:
                 raise ValueError()
@@ -91,9 +146,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"error": "操作失败，请检查目录权限和服务状态"}, 500)
 
 
-def serve(lab, port, key):
+def serve(lab, port, key, proxy=False):
+    auth = Auth(lab.db.parent / "auth.sqlite3", key)
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    server.lab, server.key = lab, key
+    server.lab, server.auth, server.proxy = lab, auth, proxy
     server.host = f"127.0.0.1:{server.server_port}"
     return server
 
@@ -102,6 +158,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8790)
+    parser.add_argument("--trusted-proxy", action="store_true",
+                        help="Require X-Lab-IP set by the trusted local proxy")
     parser.add_argument("--remote", default="", metavar="HOST:/path/to/profiles",
                         help="Read profile metadata from an SSH host")
     args = parser.parse_args()
@@ -114,7 +172,7 @@ def main():
     key = keyfile.read_text().strip()
     if not re.fullmatch(r"[\w-]{40,}", key, flags=re.ASCII) or keyfile.stat().st_mode & 0o077:
         parser.error("Check admin.key and set its permissions to 600")
-    with serve(lab, args.port, key) as server:
+    with serve(lab, args.port, key, args.trusted_proxy) as server:
         print(f"http://{server.host}/\nAdmin key file: {keyfile}", flush=True)
         server.serve_forever()
 

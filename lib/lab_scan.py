@@ -1,4 +1,4 @@
-"""List profiles or stream a single profile's version.json."""
+"""List profiles or stream a single profile's auth.json."""
 from contextlib import ExitStack
 import json
 import os

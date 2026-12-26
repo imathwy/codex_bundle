@@ -327,8 +327,8 @@ class CodexProfileTests(unittest.TestCase):
                 "      sleep 0.01\n"
                 "    done\n"
                 "    printf 'updated-by-runtime\\n' > \"$CODEX_HOME/installation_id\"\n"
-                "    printf 'atomically-replaced\\n' > \"$CODEX_HOME/version.json.next\"\n"
-                '    mv -f "$CODEX_HOME/version.json.next" "$CODEX_HOME/version.json"\n'
+                "    printf 'atomically-replaced\\n' > \"$CODEX_HOME/auth.json.next\"\n"
+                '    mv -f "$CODEX_HOME/auth.json.next" "$CODEX_HOME/auth.json"\n'
                 "    printf 'new-runtime-state\\n' > \"$CODEX_HOME/runtime-created-state\"\n"
                 "    ;;\n"
                 "  verify)\n"
@@ -384,7 +384,7 @@ class CodexProfileTests(unittest.TestCase):
             (selected_codex / "installation_id").write_text(
                 "initial-installation\n", encoding="utf-8"
             )
-            (selected_codex / "version.json").write_text(
+            (selected_codex / "auth.json").write_text(
                 "initial-version\n", encoding="utf-8"
             )
             (profiles / "current").symlink_to("default")
@@ -471,7 +471,7 @@ class CodexProfileTests(unittest.TestCase):
                 "updated-by-runtime\n",
             )
             self.assertEqual(
-                (selected_codex / "version.json").read_text(encoding="utf-8"),
+                (selected_codex / "auth.json").read_text(encoding="utf-8"),
                 "atomically-replaced\n",
             )
             self.assertEqual(

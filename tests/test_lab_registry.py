@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -33,6 +34,71 @@ class RegistryTest(unittest.TestCase):
         self.profile.mkdir(parents=True)
         self.person = dict(profile="shs-2", member="王同学")
 
+    @patch("time.time")
+    def test_auth_limits(self, clock):
+        db = self.state / "auth.sqlite3"
+        auth = server["Auth"](db, "key")
+        addr = "192.0.2.1"
+        clock.return_value = 100
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: auth.check(addr, "bad"), range(12)))
+        self.assertEqual(results.count((False, 0)), 5)
+        self.assertEqual(results.count((False, 60)), 7)
+        clock.return_value = 159.5
+        self.assertEqual(auth.check("::ffff:192.0.2.1", "key"), (False, 1))
+        self.assertEqual(auth.check("192.0.2.2", "key"), (True, 0))
+        clock.return_value = 160
+        for _ in range(4):
+            self.assertEqual(auth.check(addr, "bad"), (False, 0))
+        self.assertEqual(auth.check(addr, "bad"), (False, 1800))
+        auth = server["Auth"](db, "key")
+        clock.return_value = 1959
+        self.assertEqual(auth.check(addr, "key"), (False, 1))
+        clock.return_value = 1960
+        self.assertEqual(auth.check(addr, "key"), (True, 0))
+
+    @patch("time.time")
+    def test_success_only_resets_streak(self, clock):
+        auth = server["Auth"](self.state / "auth.sqlite3", "key")
+        addr = "2001:db8::1"
+        for now in (100, 160):
+            clock.return_value = now
+            for _ in range(4):
+                self.assertEqual(auth.check(addr, "bad"), (False, 0))
+            self.assertEqual(auth.check(addr, "key"), (True, 0))
+            self.assertEqual(auth.check(addr, "bad"), (False, 0))
+            self.assertEqual(auth.check(addr, "bad"), (False, 60))
+
+    def test_http_rate_limit(self):
+        for proxy in (False, True):
+            with server["serve"](self.lab, 0, "test", proxy) as s:
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+                url = "http://" + s.host
+                def post(ip, key):
+                    return Request(url + "/api/overview", b"{}", headers={
+                        "Origin": url, "Content-Type": "application/json", "X-Lab-Admin": key,
+                        "X-Lab-IP": ip})
+                try:
+                    for _ in range(5):
+                        with self.assertRaises(HTTPError) as err:
+                            urlopen(post("192.0.2.1", "bad"), timeout=3)
+                        err.exception.close()
+                        self.assertEqual(err.exception.code, 403)
+                    with self.assertRaises(HTTPError) as err:
+                        urlopen(post("192.0.2.1" if proxy else "192.0.2.2", "test"), timeout=3)
+                    err.exception.close()
+                    self.assertEqual(err.exception.code, 429)
+                    self.assertGreater(int(err.exception.headers["Retry-After"]), 0)
+                    if proxy:
+                        with self.assertRaises(HTTPError) as err:
+                            urlopen(post("invalid", "test"), timeout=3)
+                        err.exception.close()
+                        self.assertEqual(err.exception.code, 400)
+                        with urlopen(post("192.0.2.2", "test"), timeout=3) as resp:
+                            self.assertEqual(resp.status, 200)
+                finally:
+                    s.shutdown()
+
     def test_profiles_and_refresh(self):
         (self.parent / "current").symlink_to(self.profile)
         (self.parent / "linked").symlink_to(self.profile)
@@ -51,7 +117,7 @@ class RegistryTest(unittest.TestCase):
         out = io.BytesIO()
         lab.export_config("shs-2", out)
         with zipfile.ZipFile(out) as archive:
-            self.assertEqual(archive.namelist(), ["shs-2/.codex/version.json"])
+            self.assertEqual(archive.namelist(), ["shs-2/.codex/auth.json"])
             self.assertEqual(archive.read(archive.namelist()[0]), expected)
 
     def test_export_only_version_as_is(self):
@@ -61,7 +127,7 @@ class RegistryTest(unittest.TestCase):
         (home / "config.toml").write_text("never-export")
         for payload in (b"", b"\xffnot json\r\n", b'{"secret":"' + b'x' * 1048577 + b'"}\r\n'):
             with self.subTest(size=len(payload)):
-                (home / "version.json").write_bytes(payload)
+                (home / "auth.json").write_bytes(payload)
                 self.check_export(self.lab, payload)
         events = self.lab.history({"action": "export"})["items"]
         self.assertEqual(len(events), 3)
@@ -73,7 +139,7 @@ class RegistryTest(unittest.TestCase):
         home = self.root / "remote/shs-2/.codex"
         home.mkdir(parents=True)
         (self.profile / ".codex").mkdir()
-        (self.profile / ".codex/version.json").write_text("local")
+        (self.profile / ".codex/auth.json").write_text("local")
         # Run the actual SSH payload in a local interpreter.
         command = [sys.executable, "-IB", "-", str(self.root / "remote"), "shs-2"]
         with patch("lab_registry.remote_command", return_value=command) as invoke:
@@ -81,7 +147,7 @@ class RegistryTest(unittest.TestCase):
                 remote.export_config("shs-2", io.BytesIO())
             self.assertFalse(remote.history({})["items"])
             payload = b"\x00remote\r\n" * 150000
-            (home / "version.json").write_bytes(payload)
+            (home / "auth.json").write_bytes(payload)
             self.check_export(remote, payload)
             invoke.assert_called_with(remote.remote, "shs-2")
         self.assertEqual(len(remote.history({"action": "export"})["items"]), 1)
@@ -92,13 +158,13 @@ class RegistryTest(unittest.TestCase):
         home.mkdir()
         external = self.root / "other.json"
         external.write_text("private")
-        (home / "version.json").symlink_to(external)
+        (home / "auth.json").symlink_to(external)
         (self.parent / "linked").symlink_to(self.profile)
         for name in ("default", "current", "shs-2", "../shs-2", "linked", "absent"):
             with self.assertRaises(Problem):
                 self.lab.export_config(name, io.BytesIO())
-        (home / "version.json").unlink()
-        (home / "version.json").hardlink_to(external)
+        (home / "auth.json").unlink()
+        (home / "auth.json").hardlink_to(external)
         with self.assertRaises(Problem):
             self.lab.export_config("shs-2", io.BytesIO())
         self.assertEqual(self.lab.history({})["items"], [])
@@ -210,7 +276,7 @@ class RegistryTest(unittest.TestCase):
         home = self.profile / ".codex"
         home.mkdir()
         payload = b'{"latest_version":"1.2.3"}\r\n'
-        (home / "version.json").write_bytes(payload)
+        (home / "auth.json").write_bytes(payload)
         with server["serve"](self.lab, 0, "test") as s:
             threading.Thread(target=s.serve_forever, daemon=True).start()
             url = "http://" + s.host
@@ -225,7 +291,7 @@ class RegistryTest(unittest.TestCase):
                     ssh.assert_not_called()
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
                     self.assertEqual(archive.namelist(), ["shs-2/.codex/auth.json"])
-                    self.assertEqual(archive.read(archive.namelist()[0]), payload)
+                    self.assertEqual(archive.read(archive.namelist()[0]), auth)
             finally:
                 s.shutdown()
 
