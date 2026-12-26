@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+state=.work/lab
+mkdir -p "$state"
+if (( $# )) && [[ $# != 2 || $1 != --remote || ${2:-} != ?*:/* ]]; then
+    echo "Usage: $0 [--remote HOST:/path/to/profiles]" >&2
+    exit 1
+fi
+url=http://127.0.0.1:8790/
+listener=$(ss -H -ltnp 'sport = :8790')
+if [[ -n "$listener" ]]; then
+    [[ "$listener" =~ pid=([0-9]+), ]] || exit 1
+    pid=${BASH_REMATCH[1]}
+    mapfile -d '' -t args < "/proc/$pid/cmdline"
+    if [[ ! /proc/$pid/cwd -ef . || "${args[1]:-}" != ./bin/codex-lab ||
+          ${#args[@]} -ne $(($# + 2)) || "${args[2]:-}" != "${1:-}" || "${args[3]:-}" != "${2:-}" ]]; then
+        echo "Another service is using port 8790" >&2
+        exit 1
+    fi
+    kill -TERM "$pid"
+    for i in {1..50}; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+fi
+PYTHONDONTWRITEBYTECODE=1 setsid ./bin/codex-lab "$@" \
+    >>"$state/service.log" 2>&1 </dev/null &
+pid=$!
+for i in {1..50}; do
+    sleep 0.1
+    kill -0 "$pid" 2>/dev/null || break
+    if curl --noproxy '*' -fs --max-time 2 "$url" >/dev/null; then
+        echo "Ready  $url  PID $pid"
+        exit 0
+    fi
+done
+echo "Startup failed. Check $state/service.log" >&2
+exit 1

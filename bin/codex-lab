@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local-only Codex Bundle administrator and optional download-only listener."""
+"""Local-only Codex Bundle profile and personnel registry."""
 import argparse
 import hmac
 import json
@@ -7,18 +7,18 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
-from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-from lab_delivery import Lab, Problem
+from lab_registry import Lab, Problem
 
 ASSETS = ROOT / "web"
-FILES = {"/": ("index.html", "text/html"), "/receive": ("index.html", "text/html"),
+FILES = {"/": ("index.html", "text/html"),
          "/lab.js": ("lab.js", "text/javascript"), "/lab.css": ("lab.css", "text/css"),
          "/icons.svg": ("icons.svg", "image/svg+xml")}
 
@@ -31,36 +31,41 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
-    def reply(self, data, status=200, mime=None):
+    def reply(self, data, status=200, mime=None, filename=None):
         if not mime:
             data = json.dumps(data, ensure_ascii=False).encode()
             mime = "application/json"
         self.send_response(status)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(data.tell() if filename else len(data)))
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'")
-        if mime == "application/zip":
-            self.send_header("Content-Disposition", 'attachment; filename="LabCodex.zip"')
         self.end_headers()
-        self.wfile.write(data)
+        if filename:
+            data.seek(0)
+            shutil.copyfileobj(data, self.wfile)
+        else:
+            self.wfile.write(data)
 
     def do_GET(self):
-        if self.path not in FILES or (self.server.public and self.path == "/"):
+        if self.path not in FILES:
             return self.reply({}, 404)
         name, mime = FILES[self.path]
         self.reply((ASSETS / name).read_bytes(), mime=mime)
 
     def do_POST(self):
         server = self.server
-        if self.path != "/api/redeem":
-            if (server.public or self.headers.get("Host") != server.host
-                    or self.headers.get("Origin") != "http://" + server.host
-                    or not hmac.compare_digest(self.headers.get("X-Lab-Admin", "").encode(),
-                                               server.key.encode())):
-                return self.reply({"error": "请输入本机管理密钥"}, 403)
+        if self.path not in ("/api/overview", "/api/history", "/api/export", "/api/bind", "/api/edit", "/api/unbind"):
+            return self.reply({}, 404)
+        if (self.headers.get("Host") != server.host
+                or self.headers.get("Origin") != "http://" + server.host
+                or not hmac.compare_digest(self.headers.get("X-Lab-Admin", "").encode(),
+                                           server.key.encode())):
+            return self.reply({"error": "请输入本机管理密钥"}, 403)
         try:
             size = int(self.headers.get("Content-Length", "-1"))
             if self.headers.get_content_type() != "application/json" or not 0 < size <= 4096:
@@ -68,13 +73,16 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
                 raise ValueError()
-            if self.path == "/api/redeem":
-                return self.reply(server.lab.redeem(data.get("token", "")), mime="application/zip")
             if self.path == "/api/overview":
-                return self.reply(dict(server.lab.overview(), publicUrl=server.url))
-            if self.path in ("/api/init", "/api/bind", "/api/issue", "/api/revoke", "/api/unbind"):
-                return self.reply(server.lab.change(self.path[5:], data))
-            self.reply({}, 404)
+                return self.reply(server.lab.overview())
+            if self.path == "/api/history":
+                return self.reply(server.lab.history(data))
+            if self.path == "/api/export":
+                name = data.get("profile", "")
+                with tempfile.TemporaryFile(dir=server.lab.db.parent) as archive:
+                    server.lab.export_config(name, archive)
+                    return self.reply(archive, mime="application/zip", filename=f"{name}-config.zip")
+            return self.reply(server.lab.change(self.path[5:], data))
         except Problem as error:
             self.reply({"error": str(error)}, 409)
         except (ValueError, RecursionError):
@@ -83,9 +91,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"error": "操作失败，请检查目录权限和服务状态"}, 500)
 
 
-def serve(lab, port, key, url="", public=False):
+def serve(lab, port, key):
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    server.lab, server.key, server.url, server.public = lab, key, url, public
+    server.lab, server.key = lab, key
     server.host = f"127.0.0.1:{server.server_port}"
     return server
 
@@ -94,17 +102,11 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8790)
-    parser.add_argument("--public-url", help="HTTPS origin of download-only reverse proxy")
-    parser.add_argument("--download-port", type=int, default=8791)
-    parser.add_argument("--hook", type=Path, help="Trusted provisioning program")
+    parser.add_argument("--remote", default="", metavar="HOST:/path/to/profiles",
+                        help="Read profile metadata from an SSH host")
     args = parser.parse_args()
-    url = (args.public_url or "").rstrip("/")
-    if url and (not re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?", url) or not urlsplit(url).hostname):
-        parser.error("--public-url requires an HTTPS origin")
-    if args.hook and not (args.hook.is_absolute() and args.hook.is_file() and os.access(args.hook, os.X_OK)):
-        parser.error("--hook must be an absolute path to an executable")
     state = ROOT / ".work" / "lab"
-    lab = Lab(ROOT, state, args.hook)
+    lab = Lab(ROOT, state, args.remote)
     keyfile = state / "admin.key"
     if not keyfile.exists():
         with keyfile.open("x") as f:
@@ -112,11 +114,7 @@ def main():
     key = keyfile.read_text().strip()
     if not re.fullmatch(r"[\w-]{40,}", key, flags=re.ASCII) or keyfile.stat().st_mode & 0o077:
         parser.error("Check admin.key and set its permissions to 600")
-    with serve(lab, args.port, key, url) as server:
-        if url:
-            downloads = serve(lab, args.download_port, "", public=True)
-            Thread(target=downloads.serve_forever, daemon=True).start()
-            print("Download listener:", downloads.host, flush=True)
+    with serve(lab, args.port, key) as server:
         print(f"http://{server.host}/\nAdmin key file: {keyfile}", flush=True)
         server.serve_forever()
 
