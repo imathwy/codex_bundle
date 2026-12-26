@@ -1,5 +1,7 @@
 # Codex Bundle
 
+中文管理台见 [人员绑定与启动包下发](LAB.md)。在仓库目录运行 `./bin/codex-lab`。
+
 [![Bundle checks](https://github.com/imathwy/codex_bundle/actions/workflows/ci.yml/badge.svg)](https://github.com/imathwy/codex_bundle/actions/workflows/ci.yml)
 
 A portable Codex CLI distribution for macOS and Linux x86_64 with isolated account

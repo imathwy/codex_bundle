@@ -414,13 +414,13 @@ class CodexProfileTests(unittest.TestCase):
             legacy_environment["CODEX_HOME"] = str(selected_codex)
             legacy_runtime_binary = root / "legacy/codex"
             legacy_runtime_binary.parent.mkdir()
-            sleep_binary = shutil.which("sleep")
-            if sleep_binary is None:
-                self.fail("sleep executable is required for the process guard test")
-            shutil.copy2(sleep_binary, legacy_runtime_binary)
+            # A renamed multi-call sleep binary may dispatch to a nonexistent
+            # "codex" applet. Keep the shell itself running as the test process.
+            shutil.copy2("/bin/sh", legacy_runtime_binary)
             ordinary_child = subprocess.Popen(["sleep", "30"], env=legacy_environment)
             legacy_runtime = subprocess.Popen(
-                [str(legacy_runtime_binary), "30"], env=legacy_environment
+                [str(legacy_runtime_binary), "-c", "read -r line"],
+                stdin=subprocess.PIPE, env=legacy_environment
             )
             try:
                 blocked_result = subprocess.run(
@@ -449,6 +449,7 @@ class CodexProfileTests(unittest.TestCase):
                 if legacy_runtime.poll() is None:
                     legacy_runtime.terminate()
                     legacy_runtime.wait(timeout=5)
+                legacy_runtime.stdin.close()
                 if ordinary_child.poll() is None:
                     ordinary_child.terminate()
                     ordinary_child.wait(timeout=5)
