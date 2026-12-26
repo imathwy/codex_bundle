@@ -13,9 +13,15 @@ async function request(action, payload = {}) {
     method: 'POST', body: JSON.stringify(payload),
     headers: {'Content-Type': 'application/json', 'X-Lab-Admin': key}
   });
-  if (response.ok && action === 'export') return response.blob();
+  if (action === 'export') {
+    const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+    if (response.ok && type === 'application/zip') return response.blob();
+    if (type !== 'application/json') {
+      throw Error(`配置下载失败，服务器返回异常响应（HTTP ${response.status}）`);
+    }
+  }
   const result = await response.json();
-  if (!response.ok) {
+  if (!response.ok || action === 'export') {
     if (response.status === 403) login();
     throw Error(result.error || '操作失败');
   }

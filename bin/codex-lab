@@ -135,7 +135,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/export":
                 name = data.get("profile", "")
                 with tempfile.TemporaryFile(dir=server.lab.db.parent) as archive:
-                    server.lab.export_config(name, archive)
+                    try:
+                        server.lab.export_config(name, archive)
+                    except AttributeError:
+                        self.server.handle_error(self.request, self.client_address)
+                        return self.reply({"error": "配置导出服务异常，请联系管理员"}, 500)
                     return self.reply(archive, mime="application/zip", filename=f"{name}-config.zip")
             return self.reply(server.lab.change(self.path[5:], data))
         except Problem as error:

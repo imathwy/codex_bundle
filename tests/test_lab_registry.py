@@ -272,6 +272,25 @@ class RegistryTest(unittest.TestCase):
                          [f"page-{i}" for i in reversed(range(27))])
         self.assertFalse(second["before"])
 
+    def test_export_error_returns_json(self):
+        with server["serve"](self.lab, 0, "test") as s, \
+                patch.object(self.lab, "export_config", side_effect=AttributeError("internal")), \
+                patch.object(s, "handle_error") as log:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            url = "http://" + s.host
+            req = Request(url + "/api/export", b'{"profile":"shs-2"}', headers={
+                "Origin": url, "Content-Type": "application/json", "X-Lab-Admin": "test"})
+            try:
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(req, timeout=3)
+                with err.exception as response:
+                    self.assertEqual(response.code, 500)
+                    self.assertEqual(response.headers.get_content_type(), "application/json")
+                    self.assertNotIn("internal", json.load(response)["error"])
+                log.assert_called_once()
+            finally:
+                s.shutdown()
+
     def test_local_download(self):
         home = self.profile / ".codex"
         home.mkdir()
