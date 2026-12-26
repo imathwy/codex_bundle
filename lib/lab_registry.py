@@ -130,7 +130,7 @@ class Lab:
                     if self.remote:
                         copy_remote_auth(self.remote, name, entry)
                     else:
-                        lab_scan.copy_version(self.parent, name, entry)
+                        lab_scan.copy_auth(self.parent, name, entry)
         except (ValueError, OSError) as error:
             raise Problem("无法导出 .codex/auth.json，请检查文件、权限和磁盘空间") from error
         with self.connection(write=True) as db:
